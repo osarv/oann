@@ -23,7 +23,10 @@
 # set, the activations stay F32 and kernels/gemm multiplies them by the BF16 weights widened (bit for bit the product of
 # the widened weights). INT8 weights (Load's int8, on AMX): 8 bits and a scale per 32 inputs of an output, symmetric,
 # widened to BF16 (times the scale, rounded to nearest) 512 inputs of a block at a time into the L1 cache and added
-# from there; the head stays BF16.
+# from there; the head stays BF16. Without AMX, 8- and 4-bit weights (and the head in 8 bits beside them) decode by
+# byte dots: the activations quantized to 8 bits per 32 inputs, each output's sum by grouped byte products (gemv8,
+# gemv4) over the cores; a prompt's rows widen a span of outputs to BF16 on every core and multiply them by gemm. BF16
+# weights decoding one to four rows split the outputs over the cores (columns).
 #
 # Attention reads a paged key-value cache (Cache): pages of 64 positions of one sequence, BF16, the keys of a page and
 # head held in AddDot's pair layout over the positions and the values over the head's dimensions, so a row's scores
@@ -1085,7 +1088,7 @@ type State struct(m Model&, Rows I64, Outs I64, MaxCtx I64) {
     att mut Array<F32>& = Array<F32>(roundUp(Rows, 16) * m.C.Heads * m.C.HeadDim)
     y mut Array<F32>& = Array<F32>(roundUp(Rows, 16) * (2 * m.C.Ffn).Max(m.C.Dim))     # a perceptron's gate and up, or a projection's output
     xb mut Array<BF16>& = Array<BF16>(roundUp(Rows, 16) * widest(m.C) if m.Tile or m.Int8 or m.Int4 else 0)
-    deq mut Array<BF16>& = Array<BF16>(m.Threads * widest(m.C) * 64 if m.Tile and (m.Int8 or m.Int4) else 0)   # each task's widened block
+    deq mut Array<BF16>& = Array<BF16>((m.Threads * 64 if m.Tile else 1024) * widest(m.C) if m.Int8 or m.Int4 else 0)   # each task's widened block (no AMX: a span of outputs widened for gemm)
     scs mut Array<F32>& = Array<F32>(m.Threads * (256 + 2 * Gemv4 * widest(m.C) / 32))                  # and its scales (4 bits: its rows' too)
     qxs mut Array<U8>& = Array<U8>(m.Threads * Gemv4 * widest(m.C) if m.Int4 or m.Int8 else 0)     # 4 or 8 bits: each task's rows in 8
     # a mixture of experts: each row's experts and weights, the rows grouped by expert, an expert's rows gathered
@@ -1255,8 +1258,23 @@ fn (m Model&) linear(xb mut Array<BF16>&, deq mut Array<BF16>&, scs mut Array<F3
         join {
             for t in range tasks: spawn mmBlocks(dst, xb, w, rp, t * blocks / tasks, (t + 1) * blocks / tasks, deq[t * per:(t + 1) * per], scs[t * sp:(t + 1) * sp], qxs[t * qp:(t + 1) * qp], rows)
         }
+    } else if (w.Int4 or w.Int8) and rows > Gemv4 {
+        # 8- or 4-bit weights without AMX, the rows of a prompt: the outputs widened to BF16 rows a span at a time (on
+        # every core) and multiplied by gemm, as BF16 weights are - each weight widened once a step, not once a row
+        span := deq.Len() / w.In / 16 * 16
+        for o0 in range 0, w.Out, span {
+            n := span.Min(w.Out - o0)
+            tasks := m.Threads.Min(n / 16)
+            join {
+                for t in range tasks: spawn widenRows(w, o0 + t * n / tasks, o0 + (t + 1) * n / tasks, deq[(t * n / tasks) * w.In:])
+            }
+            c := mat.Mat<F32>(dst, o0, rows, n, w.Out)
+            a := mat.Mat<F32>(src, 0, rows, w.In, w.In)
+            b := mat.Mat<BF16>(deq, 0, n, w.In, w.In)
+            gemm.Gemm(ws, c, a, false, b, true)
+        }
     } else if w.Int4 or w.Int8 {
-        # 8- or 4-bit weights without AMX: the byte dots (gemv4, gemv8) over the rows a few at a time
+        # 8- or 4-bit weights without AMX, a few rows (decoding): the byte dots (gemv4, gemv8)
         for i in range rows * w.In: xb[i] = BF16(src[i])
         blocks := w.Out / w.Nb
         tasks := m.Threads.Min(blocks)
@@ -1280,6 +1298,29 @@ fn (m Model&) linear(xb mut Array<BF16>&, deq mut Array<BF16>&, scs mut Array<F3
     if w.Bias.Len() > 0 {
         for r in range rows {
             for o in range w.Out: dst[r * w.Out + o] += w.Bias[o]
+        }
+    }
+}
+
+# outputs o0 .. o1 (multiples of 16) of 8- or 4-bit W widened into BF16 rows of dst (row o - o0 at (o - o0) In)
+fn widenRows(w Linear&, o0 I64, o1 I64, dst mut Array<BF16>&) {
+    ng := w.In / 32
+    for o in range o0, o1 {
+        r := (o - o0) * w.In
+        if w.Int8 {
+            for i in range w.In: dst[r + i] = BF16(F32(w.Q[w.at(o, i)]) * w.Scale[(o * w.In + i) / w.Group])
+            continue
+        }
+        for g in range ng {
+            a := w.at4(o, g)
+            d, mn := F32(w.D4[a]), F32(w.M4[a])
+            for c in range 4 {
+                q :~ w.Q4[((o / 16 * ng + g) * 4 + c) * 64 + 4 * (o % 16):]
+                for t in range 4 {
+                    dst[r + 32 * g + 8 * c + t] = BF16(d * F32(I64(q[t] & 15) - 8) + mn)
+                    dst[r + 32 * g + 8 * c + 4 + t] = BF16(d * F32(I64(q[t] >> 4) - 8) + mn)
+                }
+            }
         }
     }
 }
