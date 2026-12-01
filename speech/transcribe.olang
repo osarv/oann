@@ -181,6 +181,8 @@ type Segment struct(Start F64, End F64, Text String) {
     Start                       # seconds from the clip's start
     End
     Text
+    Logp F64 = 0.0              # the mean log-probability of its text tokens under greedy decoding (0: not known)
+    Least F64 = 0.0             # the lowest of them: one word the model was unsure of (0: not known)
 }
 
 # ---- a model ready to transcribe ----
@@ -195,6 +197,7 @@ type Whisper struct(M whisper.Model, T Tokens, beams I64 = 5, where Backend = Ba
     Dec mut whisper.Decoder& = whisper.Decoder(M, 2 * beams, beams.Max(M.C.Text / 2 + 4), beams, where != Backend.Vulkan)
     Language I32 = -1                         # the last window's language token
     logp mut Array<F32>& = Array<F32>(M.C.Vocab)
+    Scores mut Vec<F32>& = Vec<F32>()          # the last greedy Decode's log-probability of each token it chose (empty after a beam search)
 }
 
 # the code ("sv", "en", ...) of the last window's language, detected or given; "" for an English-only model
@@ -356,6 +359,7 @@ fn logSoftmax(row mut Array<F32>&) {
 
 # the tokens of the window after prompt: greedy or by beam search
 fn (w mut Whisper&) Decode(prompt Array<I32>&, o Options&) Array<I32> {
+    w.Scores.Clear()
     if o.Beams > 1: return w.beam(prompt, o)
     k :~ w.Dec
     k.Reset()
@@ -371,10 +375,14 @@ fn (w mut Whisper&) Decode(prompt Array<I32>&, o Options&) Array<I32> {
             if row[i] > row[best]: best = i
         }
         gen.Push(I32(best))
+        w.Scores.Push(chosen(row, best))
         if I32(best) == w.T.Eot: break
         loop := loopOf(gen) if o.NoRepeat else 0
         if loop > 0 {
-            for _ in range 2 * loop: try gen.Pop() catch { unreachable }
+            for _ in range 2 * loop {
+                try gen.Pop() catch { unreachable }
+                try w.Scores.Pop() catch { unreachable }
+            }
             gen.Push(w.T.Eot)
             break
         }
@@ -383,6 +391,31 @@ fn (w mut Whisper&) Decode(prompt Array<I32>&, o Options&) Array<I32> {
         w.step(1)
     }
     return gen.ToArray()
+}
+
+# the log-probability of row's entry best (row: a step's logits after its rules), as log_softmax gives it
+fn chosen(row Array<F32>&, best I64) F32 {
+    big := row[best]
+    sum F64 = 0.0
+    for x in row: sum += F64(x - big).Exp()
+    return F32(-sum.Log())
+}
+
+# the mean and the lowest log-probability of gen[from:to]'s text tokens under the last greedy Decode's Scores (0, 0
+# where they are not known: a beam search, or no text token)
+fn (w Whisper&) confidence(gen Array<I32>&, from I64, to I64) F64, F64 {
+    sum F64 = 0.0
+    least F64 = 0.0
+    n I64 = 0
+    for i in range from, to.Min(w.Scores.Len()) {
+        if gen[i] >= w.T.Eot: continue
+        v := F64(w.Scores[i])
+        sum += v
+        least = least.Min(v)
+        n += 1
+    }
+    if n == 0: return 0.0, 0.0
+    return sum / F64(n), least
 }
 
 # the length k (1 .. 30) of a loop at gen's end - its last k tokens three times running - or 0
@@ -527,7 +560,9 @@ fn (w Whisper&) Cut(gen Array<I32>&, offset F64, frames I64) Array<Segment>, I64
         closes := (i < n and gen[i] >= tb and gen[i - 1] >= tb) or (i == n and lone and last > 0)
         if not closes: continue
         seg :~ gen[last:i]
-        out.Push(Segment(offset + F64(seg[0] - tb) * 0.02, offset + F64(seg[seg.Len() - 1] - tb) * 0.02, w.T.Text(seg)))
+        g := Segment(offset + F64(seg[0] - tb) * 0.02, offset + F64(seg[seg.Len() - 1] - tb) * 0.02, w.T.Text(seg))
+        g.Logp, g.Least = w.confidence(gen, last, i)
+        out.Push(g)
         last = i
     }
     if last > 0: return out.ToArray(), (frames if lone else I64(gen[last - 1] - tb) * 2)
@@ -536,7 +571,9 @@ fn (w Whisper&) Cut(gen Array<I32>&, offset F64, frames I64) Array<Segment>, I64
         if gen[i] > tb: span = F64(gen[i] - tb) * 0.02
         else if gen[i] == tb: span = F64(frames) / 100.0
     }
-    out.Push(Segment(offset, offset + span, w.T.Text(gen[:n])))
+    g := Segment(offset, offset + span, w.T.Text(gen[:n]))
+    g.Logp, g.Least = w.confidence(gen, 0, n)
+    out.Push(g)
     return out.ToArray(), frames
 }
 
@@ -933,4 +970,12 @@ test Whisper "prompt: greedy tokens the reference's (prompt_ids), the empty prom
         assert b.Len() > 0 and not b.Has(w.T.Prev) and not b.Has(w.T.Sot)
         if ci == 0: streamHolds(w, x, o)
     }
+}
+
+test chosen "a chosen token's log-probability is log_softmax's, a segment's confidence its text tokens' mean and least" {
+    row := Array<F32>[F32(2.0), F32(1.0), F32(0.0)]
+    want := 2.0 - (2.0.Exp() + 1.0.Exp() + 1.0).Log()
+    assert (F64(chosen(row, 0)) - want).Abs() < 1e-5
+    ninf := F32(-1.0) / F32(0.0)
+    assert chosen(Array<F32>[F32(3.0), ninf], 0) == F32(0.0)
 }
