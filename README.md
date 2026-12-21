@@ -1,5 +1,7 @@
 # oann
 
+> Research programme dropped 2026-12-21 (Oscar): no more research on language models or settling networks. oann stays as a library and framework; the settling and language-model parts are kept as code and history, not as a research line.
+
 Neural networks in olang: N-d tensors, kernels, a recorded graph with automatic differentiation, layers, losses,
 optimizers, transformers, state-space models, convolutions, INT8 inference, safetensors checkpoints, byte-pair tokens -
 and settling networks, systems that learn by settling into a state (docs/settling.md), with a fixed-point engine for an
@@ -202,4 +204,4 @@ Each `.olang` file is one module, imported by its path relative to the importer 
 | `docs/settling.md` | settling networks: the model, the papers it rests on, the open questions |
 | `repro/` | minimal programs for olang issues found here (`repro/README.md`) |
 
-The settling agent (its memory store, sleep, the bandit and nights experiments) lives in oagent's `agent/`; what a library needs of it is `dyn`'s rules.
+The settling agent (dropped 2026-12-21 with the research programme; its memory store, sleep, the bandit and nights experiments) lives in oagent's `agent/`; what a library needs of it is `dyn`'s rules.

@@ -5,6 +5,9 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2026-12-21: research programme dropped
+- Oscar: "we're not actually doing any research at all anymore for any kind of language model or anything. We dropped this." oann stays a library; settling and language-model research as a programme ends. README, PLAN, SPECIFICATION and DECISIONS marked.
+
 ## 2026-12-01: Whisper keeps its confidence
 - `speech`: greedy decoding keeps each chosen token's log-probability (`Whisper.Scores`, `Segment.Logp`, `Least`), so a caller can see how sure the model was.
 

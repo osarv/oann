@@ -3,6 +3,8 @@
 What is next, in priority order. Last updated 2026-12-21. Update in the same commit as work that changes it.
 Source: the "Next" section of `PROGRESS.md` and the packages of `docs/redesign.md` (4.1, 4.4). Not re-derived; check them.
 
+> Research programme dropped 2026-12-21 (Oscar): no more research on language models or settling networks. oann stays as a library and framework; the settling and language-model parts are kept as code and history, not as a research line. The items below are library work only.
+
 ## In progress
 - Nothing recorded in the repository as in progress.
 
