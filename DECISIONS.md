@@ -1,0 +1,34 @@
+# Decisions
+
+Newest first. Each decision: date, decision, reason, who decided (Oscar, or the thread with Oscar's words quoted).
+A reversed decision stays; add a new entry that says it supersedes the old one. Source: `docs/redesign.md` section 3, `DESIGN.md`, `CLAUDE.md`.
+
+## 2026-11-17: Parallel sessions
+- Decision: several Claude sessions may work on olang, oann and oagent at once; commits by another session are Oscar's own work; pull and rebase before every push, never force-push over pushed work.
+- Reason: sessions run on a local machine and cloud VMs at the same time.
+- Decided by: Oscar (`CLAUDE.md`).
+
+## 2026-11-15: GPU route
+- Decision: depend on CUDA and cuBLAS; write our own GPU kernels only where they measurably gain.
+- Reason: libraries win on products; own kernels pay for fused element work, the settle's small blocks and attention variants.
+- Decided by: Oscar ("we will depend on CUDA and CUblas either way, writing our own stuff only when we gain something from it is the way").
+
+## 2026-11-15: oann is the public framework
+- Decision: everything general, every settling mechanism included, lives in oann; the bootstrapped model's weights, recipes and created datasets live in a separate private repository.
+- Reason: "make the framework public, hide the weights".
+- Decided by: Oscar.
+
+## 2026-11-15: Networks must be prunable at run time
+- Decision: nothing may assume a planned structure is fixed: active masks on connections, sparse forms dropping entries in place, populations retiring units.
+- Reason: not the first step, but it must never be ruled out.
+- Decided by: Oscar ("dont depend it never being the case").
+
+## 2026-11-15: Redesign (round 3) and cut-over
+- Decision: replace the round 1-2 modules by the layers of `docs/redesign.md`; old modules removed in one commit (C3) once their tests were ported; last state at `pre-c3`.
+- Reason: a dynamical-system core and PyTorch-like models on one tensor type (`DESIGN.md`).
+- Decided by: Oscar ("start building oann", 2026-11-15); the design by the thread.
+
+## 2026-11-15: Core rules (redesign.md section 3)
+- Decision: shape errors checked once where given, kernels check nothing; steps, sweeps, settles and lessons allocate nothing; kernels generic over storage and accumulator; parallelism inside kernels only; closed enums for dispatch with `Custom` to open them.
+- Reason: olang's yardstick, C-like performance with no hidden cost.
+- Decided by: the thread, within Oscar's olang principles.
