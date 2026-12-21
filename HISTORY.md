@@ -1,0 +1,37 @@
+# History
+
+What happened and when, newest first. One short entry per event: date, what, why. Current state lives in `SPECIFICATION.md`.
+Add an entry in the same commit as any decision or notable change. Per-package as-built notes and measurements are in
+`PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
+come from those files (the local git history starts later).
+
+## 2026-12-01: Whisper keeps its confidence
+- `speech`: greedy decoding keeps each chosen token's log-probability (`Whisper.Scores`, `Segment.Logp`, `Least`), so a caller can see how sure the model was.
+
+## 2026-11-28: Vulkan backend and open-weight models
+- `kernels/vk` (`-define Vulkan=true`) reaches AMD, Intel and integrated GPUs; products by tiled plans, checked on software Vulkan, an RTX 4060 and a Radeon integrated GPU (`docs/vulkan.md`).
+- `llm/` decodes on a Vulkan device and on CUDA; CPUs without AMX get split one-row products and 4/8-bit weight dots.
+- `image/` runs FLUX.2 klein text-to-image on the CPU and on Vulkan; `speech/` gained speaker vectors and who-spoke-when.
+
+## 2026-11-27: Fine-tuning
+- Qwen3 fine-tuning merged: frozen weights, LoRA, NF4 QLoRA, chunked cross entropy, recompute (`make qlora`); GPU language-model training (GP9) with BF16 graphs.
+
+## 2026-11-23 to 2026-11-26: speech and CPU kernels
+- Whisper (INT8 decoder, prompts), text to speech (G2P, VITS, English and Swedish voices), keyword spotting.
+- BF16 pair-dot GEMM (`vdpbf16ps`), INT8 dots on `vpdpbusd`/`sdot`; Windows target fixes (64-bit seek, core count).
+- Migrated to olang's `~` links and `is null`.
+
+## 2026-11-21: settling research tools
+- Products split under one join, halting on a stable answer, message passing over sparse graphs, best-of-N by a model's own score, pinned allocation-free settles (`PROGRESS.md`).
+
+## 2026-11-18: GPU route finished
+- GP1 to GP8: cuBLAS and cuBLASLt products, own kernels by NVRTC, the settle and `ad` on the GPU, CUDA graphs; GP4 sets the default device as PyTorch does (`device.SetDefault`).
+- One graph energy with three trainers (backprop through steps, exact implicit gradient, equilibrium propagation); Anderson acceleration for the exact adjoint.
+- The agent's store and sleep mechanisms live in `dyn` (`dyn/store`, `dyn/sleep`, `dyn/recur`).
+
+## 2026-11-16/17: kernels, pruning, certificates
+- INT8 on `vpdpbusd` and the grouped lane total; pruning at run time (masks, tiles, ranks); settle options (Anderson, Gauss-Seidel) and the spectral then block-norm certificates.
+
+## 2026-11-15: the redesign lands (C3)
+- The round-3 design of `docs/redesign.md` replaces the round 1-2 modules; old code stays at tag/branch `pre-c3`. READMEs lose their history (moved to `PROGRESS.md`, 2026-11-16).
+- oann starts building on olang version 1.

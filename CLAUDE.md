@@ -5,3 +5,8 @@
   Push always; never delete branches.
 - The olang project's memory (`../olang/.claude/memory/`) holds the wider plan, the work order and the standing rules;
   the design is `docs/redesign.md`, progress `PROGRESS.md`.
+
+- **Coding rules and the four project files.** Oscar's rules for every project are the orchestrator repo's
+  `CODING-RULES.md` (https://github.com/osarv/orchestrator/blob/main/CODING-RULES.md, a private repository); this file adds
+  to them. Read `HISTORY.md`, `SPECIFICATION.md`, `PLAN.md` and `DECISIONS.md` at the repository root before working and
+  update them in the same commit as the work. They summarise and point at `DESIGN.md`, `PROGRESS.md` and `docs/`.
