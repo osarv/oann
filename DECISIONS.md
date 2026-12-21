@@ -3,6 +3,11 @@
 Newest first. Each decision: date, decision, reason, who decided (Oscar, or the thread with Oscar's words quoted).
 A reversed decision stays; add a new entry that says it supersedes the old one. Source: `docs/redesign.md` section 3, `DESIGN.md`, `CLAUDE.md`.
 
+## 2026-12-21: language-model and settling research dropped
+- Decision: the research programme on language models and settling networks is dropped; oann stays as a library and framework (tensors, kernels, autodiff, models, inference, GPU backends); the settling code and docs stay as they are.
+- Reason: dropped by Oscar. Decided by: Oscar, 2026-12-21: "we're not actually doing any research at all anymore for any kind of language model or anything. We dropped this."
+- Supersedes: the 2026-11-15 to 2026-11-23 research-line direction (settling as the main line, the agent's model) as it applied to oann's purpose; the library decisions below stand.
+
 ## 2026-11-17: Parallel sessions
 - Decision: several Claude sessions may work on olang, oann and oagent at once; commits by another session are Oscar's own work; pull and rebase before every push, never force-push over pushed work.
 - Reason: sessions run on a local machine and cloud VMs at the same time.

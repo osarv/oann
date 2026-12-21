@@ -5,6 +5,8 @@ Change it in the same commit as the behaviour. The full design is `DESIGN.md` (l
 acceptance numbers `docs/redesign.md` (4.3), the settling model `docs/settling.md`, usage `README.md`. This file only
 summarises and points.
 
+> Research programme dropped 2026-12-21 (Oscar): no more research on language models or settling networks. oann stays as a library and framework; the settling and language-model parts are kept as code and history, not as a research line.
+
 ## Purpose
 oann is a public neural-network framework in olang: tensors, kernels, autodiff, a dynamical-system core for settling
 networks, models, training, data and checkpoints; plus inference for openly licensed language, speech and image models.
