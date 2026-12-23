@@ -5,6 +5,9 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2026-12-23: Whisper's encoder leaves nothing behind
+- `speech/whisper`: the encoder's passes are spawned directly instead of through lambdas: what a lambda given to a task captured was copied beside it and kept as long as the model, 8 KB a window (olang fault, reported). Found as slow growth in a program that listens all day. A test reads 300 windows and pins the memory.
+
 ## 2026-12-23: a system's rules are read through a writable system
 - `System.AttachedAt` takes the system writable, and with it the learner's `pruneRoom` and `slotsOf`: the `Rule` it gives back can hold a writable reference (`Rule.Custom`), which a read-only system may not hand out (olang T25c). `dyn/learn`, `dyn/store` and `examples/mnist_learn` did not build since olang 2c4793fdd (2026-11-29), which reads `rules[i]` in place and so began to see it.
 - `dyn/learn`'s own tests are the regression test: they do not build without the change.
