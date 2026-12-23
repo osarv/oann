@@ -526,6 +526,36 @@ fn (m Model&) rows(n I64, f fn&(r0 I64, r1 I64)) {
     }
 }
 
+# the encoder's passes over the threads, n rows or values split evenly. Not lambdas given to rows: what such a one captures
+# is copied beside it, and kept as long as the model
+fn (m Model&) norm(y mut Array<F32>&, x Array<F32>&, n I64, g Norm&) {
+    t := m.Threads.Min(n).Max(1)
+    join {
+        for i in range t: spawn layerNorm(y, x, m.C.Dim, i * n / t, (i + 1) * n / t, g)
+    }
+}
+
+fn (m Model&) gelus(x mut Array<F32>&, n I64) {
+    t := m.Threads.Min(n).Max(1)
+    join {
+        for i in range t: spawn gelu(x, i * n / t, (i + 1) * n / t)
+    }
+}
+
+fn (m Model&) softmaxes(s mut Array<F32>&, n I64) {
+    t := m.Threads.Min(n).Max(1)
+    join {
+        for i in range t: spawn softmax(s, n, i * n / t, (i + 1) * n / t)
+    }
+}
+
+fn (m Model&) scaled(qkv mut Array<F32>&, n I64, by F32) {
+    t := m.Threads.Min(n).Max(1)
+    join {
+        for i in range t: spawn scaleQueries(qkv, m.C.Dim, by, i * n / t, (i + 1) * n / t)
+    }
+}
+
 # ---- the encoder ----
 
 # the encoder's buffers for up to n positions
@@ -557,7 +587,7 @@ fn (m Model&) Encode(e mut Encoder&, spec Array<F32>&, n I64) {
         }
     }
     e.a.Lin(e.x, e.col, t, m.Conv1)
-    m.rows(t * d, fn(r0 I64, r1 I64) { gelu(e.x, r0, r1) })
+    m.gelus(e.x, t * d)
     # the second, stride 2: position i's patch is frames 2i - 1 .. 2i + 1
     for i in range n {
         for ch in range d {
@@ -568,22 +598,22 @@ fn (m Model&) Encode(e mut Encoder&, spec Array<F32>&, n I64) {
         }
     }
     e.a.Lin(e.h, e.col, n, m.Conv2)
-    m.rows(n * d, fn(r0 I64, r1 I64) { gelu(e.h, r0, r1) })
+    m.gelus(e.h, n * d)
     for i in range n * d: e.x[i] = e.h[i] + m.EncPos[i]
-    for b in m.Enc: m.encBlock(e, b, n)
-    m.rows(n, fn(r0 I64, r1 I64) { layerNorm(e.Out, e.x, d, r0, r1, m.EncLn) })
+    for i in range m.Enc.Len(): m.encBlock(e, m.Enc[i], n)     # not "for b in": what a task is handed of b is a copy kept as long as m
+    m.norm(e.Out, e.x, n, m.EncLn)
 }
 
 fn (m Model&) encBlock(e mut Encoder&, b Block&, n I64) {
     d := m.C.Dim
-    m.rows(n, fn(r0 I64, r1 I64) { layerNorm(e.h, e.x, d, r0, r1, b.Ln1) })
+    m.norm(e.h, e.x, n, b.Ln1)
     e.a.Lin(e.qkv, e.h, n, b.Qkv)
     m.attend(e, n)
     e.a.Lin(e.h, e.att, n, b.O)
     for i in range n * d: e.x[i] += e.h[i]
-    m.rows(n, fn(r0 I64, r1 I64) { layerNorm(e.h, e.x, d, r0, r1, b.Ln3) })
+    m.norm(e.h, e.x, n, b.Ln3)
     e.a.Lin(e.f, e.h, n, b.Fc1)
-    m.rows(n * m.C.Ffn, fn(r0 I64, r1 I64) { gelu(e.f, r0, r1) })
+    m.gelus(e.f, n * m.C.Ffn)
     e.a.Lin(e.h, e.f, n, b.Fc2)
     for i in range n * d: e.x[i] += e.h[i]
 }
@@ -594,7 +624,7 @@ fn (m Model&) attend(e mut Encoder&, n I64) {
     d := m.C.Dim
     hd := d / m.C.EncHeads
     scale := F32(1.0 / F64(hd).Sqrt())
-    m.rows(n, fn(r0 I64, r1 I64) { scaleQueries(e.qkv, d, scale, r0, r1) })
+    m.scaled(e.qkv, n, scale)
     if m.Bf {
         m.rows(n, fn(r0 I64, r1 I64) { round(e.a.yb, e.qkv, r0 * 3 * d, r1 * 3 * d) })
         t := e.a.Threads.Min(m.C.EncHeads)
@@ -607,7 +637,7 @@ fn (m Model&) attend(e mut Encoder&, n I64) {
     for h in range m.C.EncHeads {
         o := mat.Mat<F32>(e.att, h * hd, n, hd, d)
         gemm.Gemm(e.a.ws, sm, mat.Mat<F32>(e.qkv, h * hd, n, hd, 3 * d), false, mat.Mat<F32>(e.qkv, d + h * hd, n, hd, 3 * d), true)
-        m.rows(n, fn(r0 I64, r1 I64) { softmax(e.s, n, r0, r1) })
+        m.softmaxes(e.s, n)
         gemm.Gemm(e.a.ws, o, mat.Mat<F32>(e.s, 0, n, n, n), false, mat.Mat<F32>(e.qkv, 2 * d + h * hd, n, hd, 3 * d), false)
     }
 }
@@ -668,7 +698,7 @@ fn (k Decoder&) Slot(r I64) I64 { return k.slot[r] }
 fn (m Model&) Cross(k mut Decoder&, enc mut Array<F32>&, n I64) {
     k.N = n
     span := m.C.Positions * 2 * m.C.Dim
-    for l, b in m.Dec: k.a.Lin(k.ckv[l * span:], enc, n, b.CKv)
+    for l in range m.Dec.Len(): k.a.Lin(k.ckv[l * span:], enc, n, m.Dec[l].CKv)
 }
 
 # the step being made emptied
@@ -705,7 +735,8 @@ fn (m Model&) Step(k mut Decoder&, out I64) {
         t := I64(k.tok[r])
         for i in range d: k.x[r * d + i] = m.Embed[t * d + i] + m.DecPos[k.pos[r] * d + i]
     }
-    for l, b in m.Dec {
+    for l in range m.Dec.Len() {
+        b :~ m.Dec[l]
         layerNorm(k.h, k.x, d, 0, n, b.Ln1)
         k.a.Lin(k.qkv, k.h, n, b.Qkv)
         m.selfAttend(k, l)
@@ -881,4 +912,58 @@ test Arith "INT8 products: the biased U8 dot (x86) is the signed one's integers 
             for i in range rows * out: assert y[i] == want[i], $threads + " " + $i
         }
     }
+}
+
+fn resident() I64 {
+    for line in String(try os.ReadFile("/proc/self/status") catch default "").Lines() {
+        if line.StartsWith("RssAnon:"): return try String(line[8:]).Replace("kB", "").Trim().ParseInt() catch default 0
+    }
+    return 0
+}
+
+fn blank(l mut Lin&) { l.W ~ Array<F32>(l.In * l.Out) }
+
+fn blankAll(b mut Block&) {
+    blank(b.Qkv)
+    blank(b.O)
+    blank(b.CQ)
+    blank(b.CKv)
+    blank(b.CO)
+    blank(b.Fc1)
+    blank(b.Fc2)
+}
+
+test Model "a window read, and three hundred more, leave nothing behind" {
+    c := Config()
+    c.Dim = 32
+    c.EncLayers = 8
+    c.EncHeads = 2
+    c.DecLayers = 4
+    c.DecHeads = 2
+    c.Ffn = 32
+    c.Vocab = 64
+    c.Mels = 8
+    c.Positions = 32
+    c.Text = 8
+    m := Model(c, false)
+    m.Threads = 1
+    blank(m.Conv1)
+    blank(m.Conv2)
+    blank(m.Head)
+    for i in range m.Enc.Len(): blankAll(m.Enc[i])
+    for i in range m.Dec.Len(): blankAll(m.Dec[i])
+    e := Encoder(m, c.Positions)
+    k := Decoder(m, 1, 4, 1)
+    spec := Array<F32>(c.Mels * 2 * c.Positions)
+    before I64 = 0
+    for i in range 400 {
+        if i == 100: before = resident()
+        m.Encode(e, spec, c.Positions)
+        m.Cross(k, e.Out, c.Positions)
+        k.Reset()
+        k.Add(1, 0, 0)
+        m.Step(k, 1)
+    }
+    grown := resident() - before
+    assert grown < 512, $grown + " kB"
 }
