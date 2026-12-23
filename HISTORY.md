@@ -5,6 +5,10 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2026-12-23: a system's rules are read through a writable system
+- `System.AttachedAt` takes the system writable, and with it the learner's `pruneRoom` and `slotsOf`: the `Rule` it gives back can hold a writable reference (`Rule.Custom`), which a read-only system may not hand out (olang T25c). `dyn/learn`, `dyn/store` and `examples/mnist_learn` did not build since olang 2c4793fdd (2026-11-29), which reads `rules[i]` in place and so began to see it.
+- `dyn/learn`'s own tests are the regression test: they do not build without the change.
+
 ## 2026-12-21: research programme dropped
 - Oscar: "we're not actually doing any research at all anymore for any kind of language model or anything. We dropped this." oann stays a library; settling and language-model research as a programme ends. README, PLAN, SPECIFICATION and DECISIONS marked.
 
