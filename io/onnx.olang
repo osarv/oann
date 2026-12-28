@@ -4,7 +4,7 @@
 #
 # The file is a protobuf message (onnx.proto): ModelProto's field 7 the GraphProto, whose field 1 is every NodeProto
 # (1 input, 2 output, 4 op_type, repeated strings) and field 5 every initializer, a TensorProto: 1 dims (int64s, packed
-# or not), 2 data_type (1 FLOAT), 4 float_data (packed fixed32s), 8 name, 9 raw_data (the elements little-endian). Every
+# or not), 2 data_type (1 FLOAT), 4 float_data (packed fixed32s), 5 int32_data (INT8 and UINT8 as varints), 8 name, 9 raw_data (the elements little-endian). Every
 # other field is skipped by its wire type: 0 a varint, 1 eight bytes, 2 a length and that many bytes, 5 four bytes.
 # Tensors stored outside the file (external_data) and element types other than FLOAT are refused when read.
 
@@ -174,7 +174,7 @@ fn Initializer.parse(bytes String&, from I64, to I64) Initializer ? OnnxError {
         if field == 1 and kind == 0: dims.Push(try w.varint())
         else if field == 1 and kind == 2: try packedInts(w, dims)
         else if field == 2 and kind == 0: typ = try w.varint()
-        else if (field == 4 or field == 9) and kind == 2: a, b = try w.span()
+        else if (field == 4 or field == 5 or field == 9) and kind == 2: a, b = try w.span()      # 5: int32_data, varints
         else if field == 8 and kind == 2: name = try w.text()
         else if field == 14 and kind == 2: error OnnxError.Unsupported("external data (" + name + ")")
         else: try w.skip(kind)
@@ -196,6 +196,27 @@ fn (f File&) Has(name String&) Bool { return f.index.Has(name) }
 fn (f File&) Find(name String&) Initializer& ? OnnxError {
     i := try f.index.Get(name) catch { error OnnxError.Missing(name) }
     return f.Initializers.Ref(i)
+}
+
+# the elements of an INT8 or UINT8 initializer, as its raw bytes or as int32_data (one varint each) write them
+fn (f File&) Bytes8(name String&) Array<I64> ? OnnxError {
+    t :~ try f.Find(name)
+    if t.Type != 2 and t.Type != 3: error OnnxError.Unsupported(name + ": data_type " + $t.Type + " (INT8, UINT8 read)")
+    n := t.Count()
+    out := Array<I64>(n)
+    if t.To - t.From == n {
+        for i in range n {
+            b := I64(U8(f.bytes[t.From + i]))
+            out[i] = b - 256 if t.Type == 3 and b > 127 else b
+        }
+        return out
+    }
+    w := wire(f.bytes, t.From, t.To)
+    for i in range n {
+        v := try w.varint()
+        out[i] = v - 4294967296 if v > 2147483647 else v
+    }
+    return out
 }
 
 # an initializer's elements (FLOAT)

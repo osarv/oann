@@ -201,14 +201,15 @@ type Writer struct() {
     meta Vec<String> = Vec<String>()       # key, value, key, value ...
     data mut Vec<os.File>& = Vec<os.File>() # the scratch file, made at the first Add
     scratch String = ""
+    ScratchDir String = ""                  # where the scratch file goes, before the first Add ("": TMPDIR, else /tmp)
     buf mut Array<U8>& = Array<U8>(Chunk)
 }
 
 # a scratch file's name no other writer has: the process and a count (atomic: writers on several tasks at once)
 scratchCount mut I64 = 0
 
-fn scratchPath() String {
-    dir :~ try os.Env("TMPDIR") catch { } default "/tmp"
+fn scratchPath(under String&) String {
+    dir :~ $under if under != "" else try os.Env("TMPDIR") catch { } default "/tmp"
     k := scratchCount.AtomicAdd(1) + 1
     return $dir + "/oann-checkpoint-" + $unistd.getpid() + "-" + $k + ".data"
 }
@@ -231,7 +232,7 @@ fn (w mut Writer&) AddAs<T>(name String&, t tensor.Tensor<T>&, d Dtype) ? Safete
     }
     c :~ t if t.Contiguous() else t.Clone()        # a strided view is copied, once
     if w.data.Len() == 0 {
-        w.scratch = scratchPath()
+        w.scratch = scratchPath(w.ScratchDir)
         w.data.Push(try os.File.Create(w.scratch) catch { error SafetensorsError.Io($w.scratch) })
     }
     xs :~ try c.Flat() catch { unreachable }
@@ -512,6 +513,12 @@ fn fill<T>(out mut Array<T>&, at I64, raw Array<U8>&, from I64, n I64, d Dtype, 
         case BF16 {
             if d == Dtype.BF16 {
                 for i in range n: out[at + i] = BF16.FromBits(U16(raw[from + 2 * i]) | (U16(raw[from + 2 * i + 1]) << 8))
+                return
+            }
+        }
+        case I8 {
+            if d == Dtype.I8 {
+                for i in range n: out[at + i] = I8(raw[from + i])
                 return
             }
         }

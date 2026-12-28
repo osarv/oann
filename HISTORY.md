@@ -34,6 +34,10 @@ come from those files (the local git history starts later).
 ## 2026-11-21: settling research tools
 - Products split under one join, halting on a stable answer, message passing over sparse graphs, best-of-N by a model's own score, pinned allocation-free settles (`PROGRESS.md`).
 
+## 2026-12-28: Parakeet TDT 0.6b v3 in olang (`speech/parakeet`)
+- Ported for dictation that Oscar can use: on 220 test clips (FLEURS en_us clean and 15 dB noisy, LibriSpeech under 4 s) 5.3 / 7.7 / 2.6 % words wrong against whisper-base's 13.8 / 21.0 / 8.4; the reference (sherpa-onnx) 5.6 / 7.1 / 2.5.
+- INT8 products quantize each input row and total the bytes with the target's byte dot (olang: sdot on aarch64 as of 2026-12-28); summing whole rows instead of 16 bytes a helper call made it 5x faster.
+
 ## 2026-11-18: GPU route finished
 - GP1 to GP8: cuBLAS and cuBLASLt products, own kernels by NVRTC, the settle and `ad` on the GPU, CUDA graphs; GP4 sets the default device as PyTorch does (`device.SetDefault`).
 - One graph energy with three trainers (backprop through steps, exact implicit gradient, equilibrium propagation); Anderson acceleration for the exact adjoint.

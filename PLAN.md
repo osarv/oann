@@ -13,7 +13,8 @@ Source: the "Next" section of `PROGRESS.md` and the packages of `docs/redesign.m
 2. Compacting retired units, if it pays (`PROGRESS.md`, Next).
 3. INT8: shallow products (the CNN's depth 9 and 144) (`PROGRESS.md`, Next).
 4. Vulkan: tune and test beyond the RTX 4060 and the Radeon integrated GPU; hook into `device.SetDefault` (`docs/vulkan.md`, `README.md`).
-5. Distributed training (`README.md` heading; see `docs/redesign.md`).
+5. Parakeet: streaming with cached states, Swedish measured, a GPU route (`speech/parakeet.olang`).
+6. Distributed training (`README.md` heading; see `docs/redesign.md`).
 
 ## Later / parked
 - Recorded higher-order autodiff: deferred (`PROGRESS.md`).

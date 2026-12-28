@@ -28,6 +28,11 @@ A reversed decision stays; add a new entry that says it supersedes the old one. 
 - Reason: not the first step, but it must never be ruled out.
 - Decided by: Oscar ("dont depend it never being the case").
 
+## 2026-12-28: Parakeet v3 for dictation
+- Decision: port NVIDIA's Parakeet TDT 0.6b v3 (CC-BY-4.0, int8 export) to olang; no cloud service.
+- Reason: whisper-base misses simple sentences (Oscar, 28 Dec); Parakeet is far better at the same kind of cost.
+- Decided by: Oscar ("we need a better model"); the model by the thread.
+
 ## 2026-11-15: Redesign (round 3) and cut-over
 - Decision: replace the round 1-2 modules by the layers of `docs/redesign.md`; old modules removed in one commit (C3) once their tests were ported; last state at `pre-c3`.
 - Reason: a dynamical-system core and PyTorch-like models on one tensor type (`DESIGN.md`).
