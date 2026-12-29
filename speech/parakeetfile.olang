@@ -14,16 +14,24 @@ type Error error {
 
 type out struct() {
     w mut checkpoint.Writer& = checkpoint.Writer()
+    full String = ""                        # the scratch file that could not be written: the disk, not the download
+}
+
+fn (o mut out&) add<T>(name String&, t tensor.Tensor<T>&) ? Error {
+    try o.w.Add(name, t) catch checkpoint.SafetensorsError.Io e {
+        o.full = $e.path
+        error Error.Bad(name)
+    } catch { error Error.Bad(name) }
 }
 
 fn (o mut out&) floats(name String&, a mut Array<F32>&) ? Error {
     t := try tensor.Tensor<F32>.Over(a, 0, a.Len()) catch { error Error.Bad(name) }
-    try o.w.Add(name, t) catch { error Error.Bad(name) }
+    try o.add(name, t)
 }
 
 fn (o mut out&) bytes(name String&, a mut Array<I8>&, rows I64, cols I64) ? Error {
     t := try tensor.Tensor<I8>.Over(a, 0, rows, cols) catch { error Error.Bad(name) }
-    try o.w.Add(name, t) catch { error Error.Bad(name) }
+    try o.add(name, t)
 }
 
 # the initializer's FLOAT elements as they are
@@ -164,9 +172,25 @@ fn (o mut out&) joiner(f onnx.File&) ? Error {
 }
 
 # dir's encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx and tokens.txt into the file at path (the scratch file
-# goes in dir: a phone has no /tmp)
+# goes in dir: a phone has no /tmp). Error.Bad: the files are not what they should be. os.Error: the disk (the four
+# files are untouched either way, and nothing half written stays)
 fn Convert(dir String&, path String&) ? Error, os.Error {
     o := out()
+    o.w.ScratchDir = $dir
+    defer: o.w.Discard()                    # a Save that went through has removed its scratch file already
+    try o.gather(dir) catch Error e {
+        if o.full != "": error os.Error.Failed(o.full)
+        error e
+    } catch os.Error e { error e }
+    part := path + ".part"                  # renamed when whole: a conversion cut off leaves no model behind
+    try o.w.Save(part) catch os.Error e {
+        try os.Remove(part) catch { }
+        error e
+    }
+    try os.Rename(part, path)
+}
+
+fn (o mut out&) gather(dir String&) ? Error, os.Error {
     o.w.ScratchDir = $dir
     enc := try onnx.File.Load(dir + "/encoder.int8.onnx") catch onnx.OnnxError e { error Error.Bad($e) }
     try o.encoder(enc)
@@ -181,7 +205,14 @@ fn Convert(dir String&, path String&) ? Error, os.Error {
         if parts.Len() == 2: pieces.Push($parts[0])
     }
     o.w.Meta("tokens", pieces.Join("\n"))
-    part := path + ".part"                  # renamed when whole: a conversion cut off leaves no model behind
-    try o.w.Save(part)
-    try os.Rename(part, path)
+}
+
+test Convert "files that are no model are Error.Bad, and nothing but the four files stays" {
+    dir :~ os.MkTemp()!
+    for f in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]: os.WriteFile(dir + "/" + f, "junk")!
+    bad I64 = 0
+    try Convert(dir, dir + "/m") catch Error { bad = 1 } catch os.Error { bad = 2 }
+    assert bad == 1
+    assert os.ReadDir(dir)!.Len() == 4
+    os.RemoveAll(dir)!
 }
