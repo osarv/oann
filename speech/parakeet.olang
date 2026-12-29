@@ -1,0 +1,716 @@
+# speech/parakeet - NVIDIA's Parakeet TDT 0.6b v3 (CC-BY-4.0): a FastConformer encoder (24 layers of 1024, one frame
+# in eight of the 10 ms mel frames), an LSTM prediction network and a joiner that says, for each encoder frame, a token
+# (or blank) and how many frames to move on (TDT). Offline: a clip in, its words out, punctuation and case included,
+# 25 European languages told apart by itself.
+#
+# The weights are NeMo's int8 export (sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8, the three ONNX files and tokens.txt),
+# turned once into one safetensors file (Convert) whose products are [Out x In] rows of INT8, so loading is one read per
+# tensor. A product quantizes its input rows to INT8 (each row its own scale) and totals the bytes with the target's
+# byte dot instructions (Dot4x), which is where the time goes.
+#
+#   Parakeet.Load(path)          the converted file
+#   p.Transcribe(x)              16 kHz mono samples, in the text
+#
+# Exact against onnxruntime up to the input quantization (the reference's is per tensor, this one per row).
+
+import "std/os"
+import "../io/checkpoint"
+import "../kernels/elem"
+import "../kernels/gemm"
+import "../kernels/mat"
+import "../tensor"
+import "mel"
+
+type Error error {
+    Bad(what String)
+}
+
+Mels I64 = 128
+Bins I64 = 257              # frequencies of a 512-point transform
+Fft I64 = 512
+Dim I64 = 1024
+Ffn I64 = 4096
+Layers I64 = 24
+Heads I64 = 8
+Head I64 = 128
+Kernel I64 = 9              # the convolution module's depthwise kernel
+Pred I64 = 640              # the prediction network's and the joiner's width
+Vocab I64 = 8193            # 8192 tokens and blank
+Blank I64 = 8192
+Durations I64 = 5           # 0 .. 4 frames
+MaxPerFrame I64 = 10
+Sub I64 = 8                 # mel frames an encoder frame
+
+# ---- products on INT8 ----
+
+# y = x W^T (+ bias): W [Out x In] INT8 as wq, its value s (wq + off); In a multiple of 16
+type Q struct(In I64, Out I64, W Array<I8>&, S F32, Off I32) {
+    In
+    Out
+    W
+    S
+    Off
+    sums mut Array<I32>& = Array<I32>(Out if Biased else 0)     # each row's total (the biased form takes it back out)
+    Bias mut Array<F32>& = Array<F32>(0)
+}
+
+fn (q mut Q&) Sum() {
+    if not Biased: return
+    for o in range q.Out {
+        t I32 = 0
+        for k in range q.In: t += I32(q.W[o * q.In + k])
+        q.sums[o] = t
+    }
+}
+
+# x86 has no signed-by-signed byte dot (VNNI's vpdpbusd is unsigned by signed): there the inputs go 128 up, into U8,
+# and each output takes 128 times its weight row's total back out - the same integers
+Biased Bool = TargetArch != "aarch64"
+
+# the multiply-adds a task must have to pay its spawn and join
+Task I64 = 2000000
+
+# the buffers of products: inputs quantized, their scales and totals
+type Work struct(threads I64) {
+    Threads I64 = threads
+    xq mut Array<I8>& = Array<I8>(0)
+    xu mut Array<U8>& = Array<U8>(0)
+    xs mut Array<F32>& = Array<F32>(0)
+    xt mut Array<I32>& = Array<I32>(0)
+}
+
+fn (w mut Work&) room(rows I64, n I64) {
+    if w.xq.Len() < rows * n {
+        w.xq ~ Array<I8>(rows * n)
+    }
+    if Biased and w.xu.Len() < rows * n {
+        w.xu ~ Array<U8>(rows * n)
+    }
+    if w.xs.Len() < rows {
+        w.xs ~ Array<F32>(rows)
+        w.xt ~ Array<I32>(rows)
+    }
+}
+
+# rows of src quantized, symmetric per row (scale max|x| / 127)
+fn (w mut Work&) quantize(src Array<F32>&, rows I64, n I64) {
+    for r in range rows {
+        row :~ src[r * n:(r + 1) * n]
+        top F32 = 0.0
+        for k in range n: top = top.Max(row[k].Abs())
+        sc F32 = top / 127.0 if top > 0.0 else 1.0
+        inv := 1.0 / sc
+        w.xs[r] = sc
+        out mut Array<I8>& = w.xq[r * n:(r + 1) * n]
+        total I32 = 0
+        for k in range n {
+            v := I8((row[k] * inv).RoundEven())
+            out[k] = v
+            total += I32(v)
+        }
+        w.xt[r] = total
+        if Biased {
+            for k in range n: w.xu[r * n + k] = U8(I32(out[k]) + 128)
+        }
+    }
+}
+
+# dst[: rows, : q.Out] = src[: rows, : q.In] W^T + bias, rows of src q.In apart, of dst q.Out apart
+fn (w mut Work&) Mul(dst mut Array<F32>&, src Array<F32>&, rows I64, q Q&) {
+    w.room(rows, q.In)
+    w.quantize(src, rows, q.In)
+    t := w.Threads.Min(q.Out / 4).Min(rows * q.In * q.Out / Task).Max(1)
+    if t == 1 {
+        product(dst, w, q, rows, 0, q.Out)
+        return
+    }
+    join {
+        for i in range t: spawn product(dst, w, q, rows, (i * q.Out / t) / 4 * 4, ((i + 1) * q.Out / t) / 4 * 4 if i + 1 < t else q.Out)
+    }
+}
+
+# rows a block: their bytes stay in the cache against each weight row
+RowBlock I64 = 16
+
+# outputs o0 .. o1 of dst: rows in blocks against each weight row
+fn product(dst mut Array<F32>&, w Work&, q Q&, rows I64, o0 I64, o1 I64) {
+    n := q.In
+    for r0 in range 0, rows, RowBlock {
+        r1 := (r0 + RowBlock).Min(rows)
+        for o in range o0, o1 {
+            wr :~ q.W[o * n:(o + 1) * n]
+            b F32 = q.Bias[o] if q.Bias.Len() > 0 else 0.0
+            for r in range r0, r1 {
+                a I32 = dot1(w, r, n, wr)
+                if Biased: a -= 128 * q.sums[o]
+                dst[r * q.Out + o] = F32(a + q.Off * w.xt[r]) * w.xs[r] * q.S + b
+            }
+        }
+    }
+}
+
+fn dot1(w Work&, r I64, n I64, q Array<I8>&) I32 {
+    if Biased: return (w.xu[r * n:(r + 1) * n] * q).Sum<I32>()
+    return (w.xq[r * n:(r + 1) * n] * q).Sum<I32>()
+}
+
+# ---- the weights ----
+
+type Norm struct(n I64) {
+    G mut Array<F32>& = Array<F32>(n)
+    B mut Array<F32>& = Array<F32>(n)
+}
+
+type reader struct(f checkpoint.File&) {
+    f
+}
+
+fn (r reader&) floats(name String&, n I64) Array<F32> ? Error {
+    out := Array<F32>(n)
+    t := try tensor.Tensor<F32>.Over(out, 0, n) catch { error Error.Bad(name) }
+    try r.f.Read(name, t) catch { error Error.Bad(name) }
+    return out
+}
+
+fn (r reader&) q(name String&, rows I64, cols I64, bias Bool = false) Q ? Error {
+    w := Array<I8>(rows * cols)
+    t := try tensor.Tensor<I8>.Over(w, 0, rows, cols) catch { error Error.Bad(name) }
+    try r.f.Read(name + ".w", t) catch { error Error.Bad(name) }
+    s := try r.floats(name + ".s", 1)
+    off := try r.floats(name + ".o", 1)
+    q := Q(cols, rows, w, s[0], I32(off[0]))
+    if bias: q.Bias ~ try r.floats(name + ".b", rows)
+    q.Sum()
+    return q
+}
+
+fn (r reader&) norm(name String&, n I64) Norm ? Error {
+    g := Norm(n)
+    g.G ~ try r.floats(name + ".g", n)
+    g.B ~ try r.floats(name + ".bias", n)
+    return g
+}
+
+type Block struct(Ff1a Q&, Ff1b Q&, Query Q&, Key Q&, Value Q&, Pos Q&, Out Q&, Pw1 Q&, Pw2 Q&, Ff2a Q&, Ff2b Q&, NFf1 Norm&, NAtt Norm&, NConv Norm&, NFf2 Norm&, NOut Norm&, U Array<F32>&, V Array<F32>&, Dw Array<F32>&, DwB Array<F32>&) {
+    Ff1a
+    Ff1b
+    Query
+    Key
+    Value
+    Pos
+    Out
+    Pw1
+    Pw2
+    Ff2a
+    Ff2b
+    NFf1
+    NAtt
+    NConv
+    NFf2
+    NOut
+    U
+    V
+    Dw
+    DwB
+    posP mut Array<F32>& = Array<F32>(0)    # the positions' products (Pos) for distances -posN+1 .. posN-1
+    posN I64 = 0                            # (made again as longer clips come)
+}
+
+fn Block.Load(r reader&, p String&) Block ? Error {
+    return Block(
+        try r.q(p + "ff1a", Ffn, Dim), try r.q(p + "ff1b", Dim, Ffn)
+        try r.q(p + "q", Dim, Dim), try r.q(p + "k", Dim, Dim), try r.q(p + "v", Dim, Dim), try r.q(p + "pos", Dim, Dim)
+        try r.q(p + "o", Dim, Dim), try r.q(p + "pw1", 2 * Dim, Dim), try r.q(p + "pw2", Dim, Dim)
+        try r.q(p + "ff2a", Ffn, Dim), try r.q(p + "ff2b", Dim, Ffn)
+        try r.norm(p + "nff1", Dim), try r.norm(p + "natt", Dim), try r.norm(p + "nconv", Dim)
+        try r.norm(p + "nff2", Dim), try r.norm(p + "nout", Dim)
+        try r.floats(p + "u", Heads * Head), try r.floats(p + "v_bias", Heads * Head)
+        try r.floats(p + "dw", Kernel * Dim), try r.floats(p + "dwb", Dim))
+}
+
+type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Array<F32>&, C2 Array<F32>&, C2B Array<F32>&, C3 mut Array<F32>&, C3B Array<F32>&, C5 Array<F32>&, C5B Array<F32>&, C6 mut Array<F32>&, C6B Array<F32>&, PreOut Q&, Embed Array<F32>&, W0 Q&, R0 Q&, B0 Array<F32>&, W1 Q&, R1 Q&, B1 Array<F32>&, JoinEnc Q&, JoinPred Q&, JoinOut Q&) {
+    Tokens
+    Threads
+    C0
+    C0B
+    C2
+    C2B
+    C3
+    C3B
+    C5
+    C5B
+    C6
+    C6B
+    PreOut
+    Embed
+    W0
+    R0
+    B0
+    W1
+    R1
+    B1
+    JoinEnc
+    JoinPred
+    JoinOut
+    Blocks mut Vec<Block>& = Vec<Block>()
+    filters Array<F32>& = mel.Filters(Mels, 8000.0, Bins)
+}
+
+# the model of the converted file, its products on `threads` tasks
+fn Parakeet.Load(path String&, threads I64 = 4) Parakeet ? Error, os.Error {
+    f := try checkpoint.File.Load(path) catch checkpoint.SafetensorsError e { error Error.Bad($e) }
+    r := reader(f)
+    text := try f.Meta.Get("tokens") catch { error Error.Bad("no tokens") }
+    tokens := text.Split("\n")
+    if tokens.Len() < Vocab: error Error.Bad("tokens")
+    p := Parakeet(tokens, threads
+        try r.floats("c0", 256 * 9), try r.floats("c0b", 256), try r.floats("c2", 256 * 9), try r.floats("c2b", 256)
+        try r.floats("c3", 256 * 256), try r.floats("c3b", 256), try r.floats("c5", 256 * 9), try r.floats("c5b", 256)
+        try r.floats("c6", 256 * 256), try r.floats("c6b", 256)
+        try r.q("preout", Dim, 4096, true)
+        try r.floats("embed", Vocab * Pred)
+        try r.q("w0", 4 * Pred, Pred), try r.q("r0", 4 * Pred, Pred), try r.floats("b0", 8 * Pred)
+        try r.q("w1", 4 * Pred, Pred), try r.q("r1", 4 * Pred, Pred), try r.floats("b1", 8 * Pred)
+        try r.q("jenc", Pred, Dim, true), try r.q("jpred", Pred, Pred, true), try r.q("jout", Vocab + Durations, Pred, true))
+    for i in range Layers: p.Blocks.Push(try Block.Load(r, "l" + $i + "."))
+    return p
+}
+
+# ---- the features (NeMo's) ----
+
+# an in-place radix-2 transform of re + i im, n a power of two
+fn fft(re mut Array<F64>&, im mut Array<F64>&, cs Array<F64>&, sn Array<F64>&) {
+    n := re.Len()
+    j I64 = 0
+    for i in range 1, n {
+        bit := n >> 1
+        for j & bit != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j |= bit
+        if i < j {
+            re[i], re[j] = re[j], re[i]
+            im[i], im[j] = im[j], im[i]
+        }
+    }
+    len I64 = 2
+    for len <= n {
+        step := n / len
+        for i in range 0, n, len {
+            for k in range len / 2 {
+                wr := cs[k * step]
+                wi := sn[k * step]
+                a := i + k
+                b := a + len / 2
+                tr := re[b] * wr - im[b] * wi
+                ti := re[b] * wi + im[b] * wr
+                re[b] = re[a] - tr
+                im[b] = im[a] - ti
+                re[a] += tr
+                im[a] += ti
+            }
+        }
+        len *= 2
+    }
+}
+
+# the log-mel features of 16 kHz samples, [frames x Mels], each mel normalised over the frames: pre-emphasis 0.97, a
+# 25 ms Hann window every 10 ms (zeros past the ends), 512-point power spectrum, 128 Slaney filters, log
+fn (p Parakeet&) Features(x Array<F32>&) Array<F32>, I64 {
+    n := x.Len()
+    y := Array<F64>(n + Fft)
+    for i in range n: y[Fft / 2 + i] = F64(x[i]) - (0.97 * F64(x[i - 1]) if i > 0 else 0.0)
+    frames := n / 160
+    if frames < 2: return Array<F32>(0), 0
+    window := Array<F64>(400)
+    for i in range 400: window[i] = 0.5 - 0.5 * (2.0 * Pi * F64(i) / 399.0).Cos()
+    cs := Array<F64>(Fft / 2)
+    sn := Array<F64>(Fft / 2)
+    for i in range Fft / 2 {
+        cs[i] = (2.0 * Pi * F64(i) / F64(Fft)).Cos()
+        sn[i] = -(2.0 * Pi * F64(i) / F64(Fft)).Sin()
+    }
+    out := Array<F32>(frames * Mels)
+    re := Array<F64>(Fft)
+    im := Array<F64>(Fft)
+    power := Array<F32>(Bins)
+    lead := (Fft - 400) / 2
+    for f in range frames {
+        for i in range Fft {
+            re[i] = 0.0
+            im[i] = 0.0
+        }
+        for i in range 400: re[lead + i] = y[f * 160 + lead + i] * window[i]
+        fft(re, im, cs, sn)
+        for k in range Bins: power[k] = F32(re[k] * re[k] + im[k] * im[k])
+        for m in range Mels {
+            s := (p.filters[m * Bins:(m + 1) * Bins] * power).Sum<F32>()
+            out[f * Mels + m] = F32((F64(s) + 5.9604644775390625e-8).Log())
+        }
+    }
+    for m in range Mels {
+        s F64 = 0.0
+        for f in range frames: s += F64(out[f * Mels + m])
+        mean := s / F64(frames)
+        v F64 = 0.0
+        for f in range frames: v += (F64(out[f * Mels + m]) - mean) * (F64(out[f * Mels + m]) - mean)
+        inv := 1.0 / ((v / F64(frames - 1)).Sqrt() + 1e-5)
+        for f in range frames: out[f * Mels + m] = F32((F64(out[f * Mels + m]) - mean) * inv)
+    }
+    return out, frames
+}
+
+# ---- the encoder ----
+
+# (n + 1) / 2: a stride-2 convolution of 3 taps with 1 of padding
+fn halved(n I64) I64 { return (n - 1) / 2 + 1 }
+
+# a 3x3 stride-2 convolution of in [t x f x ci] (channels last) into [halved t x halved f x 256], then ReLU where
+# `relu`: with `depthwise` channel c from channel c alone (w [256 x 9]), else from the one input channel (ci 1)
+fn conv33(x Array<F32>&, t I64, f I64, w Array<F32>&, b Array<F32>&, depthwise Bool, relu Bool) Array<F32> {
+    to, fo := halved(t), halved(f)
+    out := Array<F32>(to * fo * 256)
+    for i in range to {
+        for j in range fo {
+            d mut Array<F32>& = out[(i * fo + j) * 256:(i * fo + j + 1) * 256]
+            for c in range 256: d[c] = b[c]
+            for kt in range 3 {
+                a := 2 * i + kt - 1
+                if a < 0 or a >= t: continue
+                for kf in range 3 {
+                    g := 2 * j + kf - 1
+                    if g < 0 or g >= f: continue
+                    tap := kt * 3 + kf
+                    if depthwise {
+                        for c in range 256: d[c] += w[c * 9 + tap] * x[(a * f + g) * 256 + c]
+                    } else {
+                        v := x[a * f + g]
+                        for c in range 256: d[c] += w[c * 9 + tap] * v
+                    }
+                }
+            }
+            if relu {
+                for c in range 256: d[c] = d[c].Max(0.0)
+            }
+        }
+    }
+    return out
+}
+
+# the pointwise convolution: [rows x 256] W^T + b, then ReLU
+fn pointwise(ws mut gemm.Workspace<F32>&, x mut Array<F32>&, rows I64, wm mut Array<F32>&, b Array<F32>&) Array<F32> {
+    out := Array<F32>(rows * 256)
+    gemm.Gemm(ws, mat.Mat<F32>(out, 0, rows, 256, 256), mat.Mat<F32>(x, 0, rows, 256, 256), false, mat.Mat<F32>(wm, 0, 256, 256, 256), true, epi = gemm.Epilogue.Bias(b))
+    for i in range out.Len(): out[i] = out[i].Max(0.0)
+    return out
+}
+
+# mel [frames x 128] into the first layer's states [T x Dim], T = frames / 8 rounded up
+fn (p mut Parakeet&) preEncode(w mut Work&, ws mut gemm.Workspace<F32>&, mels Array<F32>&, frames I64) Array<F32>, I64 {
+    a := conv33(mels, frames, Mels, p.C0, p.C0B, false, true)
+    t1, f1 := halved(frames), halved(Mels)
+    b := conv33(a, t1, f1, p.C2, p.C2B, true, false)
+    t2, f2 := halved(t1), halved(f1)
+    c := pointwise(ws, b, t2 * f2, p.C3, p.C3B)
+    d := conv33(c, t2, f2, p.C5, p.C5B, true, false)
+    t, f := halved(t2), halved(f2)
+    e := pointwise(ws, d, t * f, p.C6, p.C6B)
+    # a frame's row is channel by channel, each its f frequencies
+    rows := Array<F32>(t * 256 * f)
+    for i in range t {
+        for ch in range 256 {
+            for j in range f: rows[i * 256 * f + ch * f + j] = e[(i * f + j) * 256 + ch]
+        }
+    }
+    out := Array<F32>(t * Dim)
+    w.Mul(out, rows, t, p.PreOut)
+    return out, t
+}
+
+fn layerNorm(y mut Array<F32>&, x Array<F32>&, rows I64, g Norm&) {
+    n := g.G.Len()
+    for r in range rows {
+        xr :~ x[r * n:(r + 1) * n]
+        mean := xr.Sum<F32>() / F32(n)
+        v F32 = 0.0
+        for i in range n: v += (xr[i] - mean) * (xr[i] - mean)
+        inv := 1.0 / (v / F32(n) + 1e-5).Sqrt()
+        yr mut Array<F32>& = y[r * n:(r + 1) * n]
+        for i in range n: yr[i] = (xr[i] - mean) * inv * g.G[i] + g.B[i]
+    }
+}
+
+# y = x swish(x), in place
+fn swish(x mut Array<F32>&, n I64) {
+    for i in range n: x[i] = x[i] * elem.FastSigmoid(x[i])
+}
+
+# the sinusoidal table the positions' products are made of: rows are the distances d = n - 1 down to 1 - n
+fn positions(n I64) Array<F32> {
+    out := Array<F32>((2 * n - 1) * Dim)
+    for r in range 2 * n - 1 {
+        pos := F64(n - 1 - r)
+        for i in range Dim / 2 {
+            a := pos * (-9.210340371976184 * F64(2 * i) / F64(Dim)).Exp()
+            out[r * Dim + 2 * i] = F32(a.Sin())
+            out[r * Dim + 2 * i + 1] = F32(a.Cos())
+        }
+    }
+    return out
+}
+
+# the buffers of an encode of T frames
+type buffers struct(T I64, threads I64, spaces mut Array<gemm.Workspace<F32>>&) {
+    T
+    each mut Array<gemm.Workspace<F32>>& = spaces
+    h mut Array<F32>& = Array<F32>(T * Dim)
+    f mut Array<F32>& = Array<F32>(T * Ffn)
+    g mut Array<F32>& = Array<F32>(T * Dim)
+    q mut Array<F32>& = Array<F32>(T * Dim)
+    qv mut Array<F32>& = Array<F32>(T * Dim)
+    k mut Array<F32>& = Array<F32>(T * Dim)
+    v mut Array<F32>& = Array<F32>(T * Dim)
+    att mut Array<F32>& = Array<F32>(T * Dim)
+    s mut Array<F32>& = Array<F32>(threads * T * T)
+    rel mut Array<F32>& = Array<F32>(threads * T * (2 * T - 1))
+}
+
+# the positions' products of the layer for T frames: kept, and made again for a longer clip
+fn (b mut Block&) pos(w mut Work&, T I64) mut Array<F32>&, I64 {
+    if T > b.posN {
+        n := T.Max(256)
+        b.posP ~ Array<F32>((2 * n - 1) * Dim)
+        w.Mul(b.posP, positions(n), 2 * n - 1, b.Pos)
+        b.posN = n
+    }
+    return b.posP[(b.posN - T) * Dim:(b.posN + T - 1) * Dim], 2 * T - 1
+}
+
+# heads h0 .. h1: softmax((q + u) k^T + (q + v) p^T) v, p the positions' (p[T - 1 - i + j] for query i and key j)
+fn heads(ws mut gemm.Workspace<F32>&, c mut buffers&, s mut Array<F32>&, rel mut Array<F32>&, p mut Array<F32>&, h0 I64, h1 I64) {
+    T := c.T
+    R := 2 * T - 1
+    scale := F32(1.0 / F64(Head).Sqrt())
+    for h in range h0, h1 {
+        gemm.Gemm(ws, mat.Mat<F32>(s, 0, T, T, T), mat.Mat<F32>(c.q, h * Head, T, Head, Dim), false, mat.Mat<F32>(c.k, h * Head, T, Head, Dim), true)
+        gemm.Gemm(ws, mat.Mat<F32>(rel, 0, T, R, R), mat.Mat<F32>(c.qv, h * Head, T, Head, Dim), false, mat.Mat<F32>(p, h * Head, R, Head, Dim), true)
+        for i in range T {
+            row mut Array<F32>& = s[i * T:(i + 1) * T]
+            from := i * R + T - 1 - i
+            top F32 = -1e30
+            for j in range T {
+                row[j] = (row[j] + rel[from + j]) * scale
+                top = top.Max(row[j])
+            }
+            total F32 = 0.0
+            for j in range T {
+                row[j] = elem.FastExp(row[j] - top)
+                total += row[j]
+            }
+            inv := 1.0 / total
+            for j in range T: row[j] *= inv
+        }
+        gemm.Gemm(ws, mat.Mat<F32>(c.att, h * Head, T, Head, Dim), mat.Mat<F32>(s, 0, T, T, T), false, mat.Mat<F32>(c.v, h * Head, T, Head, Dim), false)
+    }
+}
+
+fn (p Parakeet&) attention(w mut Work&, c mut buffers&, b mut Block&) {
+    T := c.T
+    w.Mul(c.q, c.h, T, b.Query)
+    w.Mul(c.k, c.h, T, b.Key)
+    w.Mul(c.v, c.h, T, b.Value)
+    for i in range T {
+        for d in range Dim {
+            x := c.q[i * Dim + d]
+            c.q[i * Dim + d] = x + b.U[d]
+            c.qv[i * Dim + d] = x + b.V[d]
+        }
+    }
+    pm, _ := b.pos(w, T)
+    t := p.Threads.Min(Heads).Max(1)
+    join {
+        for i in range t: spawn heads(c.each[i], c, c.s[i * T * T:(i + 1) * T * T], c.rel[i * T * (2 * T - 1):(i + 1) * T * (2 * T - 1)], pm, i * Heads / t, (i + 1) * Heads / t)
+    }
+    w.Mul(c.h, c.att, T, b.Out)
+}
+
+# the convolution module: pointwise, gated (GLU), depthwise over time, swish, pointwise
+fn convModule(w mut Work&, c mut buffers&, b Block&) {
+    T := c.T
+    w.Mul(c.f, c.h, T, b.Pw1)                          # [T x 2 Dim]
+    for i in range T {
+        for d in range Dim: c.g[i * Dim + d] = c.f[i * 2 * Dim + d] * elem.FastSigmoid(c.f[i * 2 * Dim + Dim + d])
+    }
+    half := Kernel / 2
+    for i in range T {
+        out mut Array<F32>& = c.h[i * Dim:(i + 1) * Dim]
+        for d in range Dim: out[d] = b.DwB[d]
+        for k in range Kernel {
+            a := i + k - half
+            if a < 0 or a >= T: continue
+            x :~ c.g[a * Dim:(a + 1) * Dim]
+            y :~ b.Dw[k * Dim:(k + 1) * Dim]
+            for d in range Dim: out[d] += y[d] * x[d]
+        }
+    }
+    swish(c.h, T * Dim)
+    w.Mul(c.f, c.h, T, b.Pw2)
+    for i in range T * Dim: c.h[i] = c.f[i]
+}
+
+fn (p Parakeet&) feedForward(w mut Work&, c mut buffers&, a Q&, b Q&) {
+    T := c.T
+    w.Mul(c.f, c.h, T, a)
+    swish(c.f, T * Ffn)
+    w.Mul(c.h, c.f, T, b)
+}
+
+fn (p Parakeet&) layer(w mut Work&, c mut buffers&, x mut Array<F32>&, b mut Block&) {
+    n := c.T * Dim
+    layerNorm(c.h, x, c.T, b.NFf1)
+    p.feedForward(w, c, b.Ff1a, b.Ff1b)
+    for i in range n: x[i] += 0.5 * c.h[i]
+    layerNorm(c.h, x, c.T, b.NAtt)
+    p.attention(w, c, b)
+    for i in range n: x[i] += c.h[i]
+    layerNorm(c.h, x, c.T, b.NConv)
+    convModule(w, c, b)
+    for i in range n: x[i] += c.h[i]
+    layerNorm(c.h, x, c.T, b.NFf2)
+    p.feedForward(w, c, b.Ff2a, b.Ff2b)
+    for i in range n: x[i] += 0.5 * c.h[i]
+    layerNorm(c.h, x, c.T, b.NOut)
+    for i in range n: x[i] = c.h[i]
+}
+
+# the encoded frames of mel features, [T x Dim]
+fn (p mut Parakeet&) Encode(mels Array<F32>&, frames I64) Array<F32>, I64 {
+    w := Work(p.Threads)
+    ws := gemm.Workspace<F32>(p.Threads, Dim)
+    x, T := p.preEncode(w, ws, mels, frames)
+    made := Vec<gemm.Workspace<F32>>()
+    for _ in range p.Threads: made.Push(gemm.Workspace<F32>(1, (2 * T).Max(Head)))
+    c := buffers(T, p.Threads, made.ToArray())
+    for i in range p.Blocks.Len(): p.layer(w, c, x, p.Blocks.RefMut(i))
+    return x, T
+}
+
+# ---- the prediction network and the joiner ----
+
+type state struct() {
+    h0 mut Array<F32>& = Array<F32>(Pred)
+    c0 mut Array<F32>& = Array<F32>(Pred)
+    h1 mut Array<F32>& = Array<F32>(Pred)
+    c1 mut Array<F32>& = Array<F32>(Pred)
+}
+
+# one LSTM step (gates i, o, f, c): h and c move on over x
+fn lstm(w mut Work&, x Array<F32>&, h mut Array<F32>&, c mut Array<F32>&, wx Q&, wh Q&, bias Array<F32>&) {
+    g := Array<F32>(4 * Pred)
+    r := Array<F32>(4 * Pred)
+    w.Mul(g, x, 1, wx)
+    w.Mul(r, h, 1, wh)
+    for i in range 4 * Pred: g[i] += r[i] + bias[i] + bias[4 * Pred + i]
+    for i in range Pred {
+        gi := elem.FastSigmoid(g[i])
+        go := elem.FastSigmoid(g[Pred + i])
+        gf := elem.FastSigmoid(g[2 * Pred + i])
+        gc := g[3 * Pred + i]
+        cn := gf * c[i] + gi * elem.FastTanh(gc)
+        c[i] = cn
+        h[i] = go * elem.FastTanh(cn)
+    }
+}
+
+# the prediction network after token t, projected for the joiner into out
+fn (p Parakeet&) predict(w mut Work&, s mut state&, t I64, out mut Array<F32>&) {
+    lstm(w, p.Embed[t * Pred:(t + 1) * Pred], s.h0, s.c0, p.W0, p.R0, p.B0)
+    lstm(w, s.h0, s.h1, s.c1, p.W1, p.R1, p.B1)
+    w.Mul(out, s.h1, 1, p.JoinPred)
+}
+
+# the text of mel features
+fn (p mut Parakeet&) decode(x Array<F32>&, T I64) Array<I64> {
+    w := Work(p.Threads)
+    enc := Array<F32>(T * Pred)
+    w.Mul(enc, x, T, p.JoinEnc)
+    s := state()
+    pred := Array<F32>(Pred)
+    p.predict(w, s, Blank, pred)
+    joint := Array<F32>(Pred)
+    logits := Array<F32>(Vocab + Durations)
+    out := Vec<I64>()
+    here I64 = 0              # tokens at this frame
+    t I64 = 0
+    for t < T {
+        for i in range Pred: joint[i] = (enc[t * Pred + i] + pred[i]).Max(0.0)
+        w.Mul(logits, joint, 1, p.JoinOut)
+        y := argmax(logits, 0, Vocab)
+        skip := argmax(logits, Vocab, Vocab + Durations) - Vocab
+        if y != Blank {
+            out.Push(y)
+            p.predict(w, s, y, pred)
+            here += 1
+        }
+        if skip > 0: here = 0
+        if here >= MaxPerFrame {
+            here = 0
+            skip = 1
+        }
+        if y == Blank and skip == 0 {
+            here = 0
+            skip = 1
+        }
+        t += skip
+    }
+    return out.ToArray()
+}
+
+fn argmax(a Array<F32>&, from I64, to I64) I64 {
+    best := from
+    for i in range from + 1, to {
+        if a[i] > a[best]: best = i
+    }
+    return best
+}
+
+# the words of tokens: each "▁" is a space before its piece
+fn (p Parakeet&) Text(tokens Array<I64>&) String {
+    s := String("")
+    for t in tokens {
+        if t >= 0 and t < p.Tokens.Len(): s += p.Tokens[t]     # a number that is no token is left out
+    }
+    return $s.Split("▁").Join(" ").Trim()
+}
+
+# the text said in x (16 kHz mono in -1 .. 1); "" for less than a frame pair of it
+fn (p mut Parakeet&) Transcribe(x Array<F32>&) String {
+    mels, frames := p.Features(x)
+    if frames < 2: return String("")
+    enc, T := p.Encode(mels, frames)
+    return p.Text(p.decode(enc, T))
+}
+
+test Q "a product on INT8 is the plain arithmetic of its quantized rows, the biased form and the split over tasks too" {
+    rows, cols, n := 40, 48, 32
+    w := Array<I8>(cols * n)
+    for i in range w.Len(): w[i] = I8((i * 37 % 255) - 127)
+    q := Q(n, cols, w, 0.01, 3)
+    q.Sum()
+    src := Array<F32>(rows * n)
+    for i in range src.Len(): src[i] = F32((i * 13 % 101) - 50) / 7.0
+    got := Array<F32>(rows * cols)
+    work := Work(4)
+    work.Mul(got, src, rows, q)
+    for r in range rows {
+        top F32 = 0.0
+        for k in range n: top = top.Max(src[r * n + k].Abs())
+        sc := top / 127.0
+        for o in range cols {
+            a I32 = 0
+            for k in range n: a += I32((src[r * n + k] / sc).RoundEven()) * (I32(w[o * n + k]) + 3)
+            assert (got[r * cols + o] - F32(a) * sc * 0.01).Abs() < 1e-3, "row " + $r + " out " + $o
+        }
+    }
+}

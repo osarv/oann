@@ -1,0 +1,219 @@
+# speech/parakeetfile - Parakeet's three ONNX files (int8, from sherpa-onnx's export of NVIDIA's model) and tokens.txt
+# turned into the one safetensors file parakeet.Load reads: every product's weights [Out x In] INT8 (an UINT8 weight w
+# held as w - 128, its value s (w - zp)), the float tensors as they are, the tokens in the header. Run once, after the
+# download.
+
+import "std/os"
+import "../io/checkpoint"
+import "../io/onnx"
+import "../tensor"
+
+type Error error {
+    Bad(what String)
+}
+
+type out struct() {
+    w mut checkpoint.Writer& = checkpoint.Writer()
+    full String = ""                        # the scratch file that could not be written: the disk, not the download
+}
+
+fn (o mut out&) add<T>(name String&, t tensor.Tensor<T>&) ? Error {
+    try o.w.Add(name, t) catch checkpoint.SafetensorsError.Io e {
+        o.full = $e.path
+        error Error.Bad(name)
+    } catch { error Error.Bad(name) }
+}
+
+fn (o mut out&) floats(name String&, a mut Array<F32>&) ? Error {
+    t := try tensor.Tensor<F32>.Over(a, 0, a.Len()) catch { error Error.Bad(name) }
+    try o.add(name, t)
+}
+
+fn (o mut out&) bytes(name String&, a mut Array<I8>&, rows I64, cols I64) ? Error {
+    t := try tensor.Tensor<I8>.Over(a, 0, rows, cols) catch { error Error.Bad(name) }
+    try o.add(name, t)
+}
+
+# the initializer's FLOAT elements as they are
+fn (o mut out&) copy(f onnx.File&, from String&, to String&) ? Error {
+    a mut Array<F32>& = try f.Floats(from) catch { error Error.Bad(from) }
+    try o.floats(to, a)
+}
+
+fn scalar(f onnx.File&, name String&) I64 ? Error {
+    a := try f.Bytes8(name) catch { error Error.Bad(name) }
+    if a.Len() < 1: error Error.Bad(name)
+    return a[0]
+}
+
+# the quantized weight `w` (name_quantized, with name_scale and name_zero_point) as [rows x cols], rows the products'
+# outputs; `transposed` where the file holds it [cols x rows]
+fn (o mut out&) product(f onnx.File&, w String&, to String&, transposed Bool) ? Error {
+    base := w.Replace("_quantized", "")
+    t := try f.Find(w) catch { error Error.Bad(w) }
+    if t.Dims.Len() < 2: error Error.Bad(w + ": " + $t.Dims)
+    d0 := t.Dims[t.Dims.Len() - 2]
+    d1 := t.Dims[t.Dims.Len() - 1]
+    if t.Dims.Len() == 3 and t.Dims[0] == 1 and d1 != 1: d0 = t.Dims[1]
+    if t.Dims.Len() == 3 and t.Dims[2] == 1 {
+        d0 = t.Dims[0]
+        d1 = t.Dims[1]
+    }
+    v := try f.Bytes8(w) catch { error Error.Bad(w) }
+    zp := try scalar(f, base + "_zero_point")
+    signed := t.Type == 3
+    off := -zp if signed else 128 - zp
+    rows := d1 if transposed else d0
+    cols := d0 if transposed else d1
+    if rows <= 0 or cols <= 0 or rows > v.Len() / cols or rows * cols != v.Len(): error Error.Bad(w + ": " + $v.Len() + " bytes, " + $rows + " x " + $cols)
+    q := Array<I8>(rows * cols)
+    for r in range rows {
+        for c in range cols {
+            x := v[c * rows + r] if transposed else v[r * cols + c]
+            q[r * cols + c] = I8(x if signed else x - 128)
+        }
+    }
+    try o.bytes(to + ".w", q, rows, cols)
+    s := try f.Floats(base + "_scale") catch { error Error.Bad(base) }
+    scale mut Array<F32>& = Array<F32>[s[0]]
+    offset mut Array<F32>& = Array<F32>[F32(off)]
+    try o.floats(to + ".s", scale)
+    try o.floats(to + ".o", offset)
+}
+
+# "/layers.3/feed_forward1/linear1/..." -> "l3.ff1a"
+fn role(path String&) String ? Error {
+    part := path.Split("/")
+    if part.Len() < 3: error Error.Bad(path)
+    if part[1] == "pre_encode": return "preout"
+    if not part[1].StartsWith("layers."): error Error.Bad(path)
+    l := "l" + part[1].Split(".")[1] + "."
+    m := part[2]
+    if m == "feed_forward1": return l + ("ff1a" if part[3] == "linear1" else "ff1b")
+    if m == "feed_forward2": return l + ("ff2a" if part[3] == "linear1" else "ff2b")
+    if m == "conv": return l + ("pw1" if part[3] == "pointwise_conv1" else "pw2")
+    if part[3] == "linear_q": return l + "q"
+    if part[3] == "linear_k": return l + "k"
+    if part[3] == "linear_v": return l + "v"
+    if part[3] == "linear_pos": return l + "pos"
+    if part[3] == "linear_out": return l + "o"
+    error Error.Bad(path)
+}
+
+fn (o mut out&) encoder(f onnx.File&) ? Error {
+    for n in f.Nodes {
+        if n.Op == "MatMulInteger" {
+            try o.product(f, n.Inputs[1], try role(n.Outputs[0]), true)
+        } else if n.Op == "ConvInteger" {
+            try o.product(f, n.Inputs[1], try role(n.Outputs[0]), false)
+        } else if n.Op == "Conv" and n.Outputs[0].Contains("depthwise_conv") {
+            l := "l" + n.Outputs[0].Split("/")[1].Split(".")[1] + "."
+            w := try f.Floats(n.Inputs[1]) catch { error Error.Bad(n.Inputs[1]) }
+            if w.Len() != 1024 * 9: error Error.Bad(n.Inputs[1])
+            t := Array<F32>(1024 * 9)
+            for c in range 1024 {
+                for k in range 9: t[k * 1024 + c] = w[c * 9 + k]
+            }
+            try o.floats(l + "dw", t)
+            try o.copy(f, n.Inputs[2], l + "dwb")
+        }
+    }
+    for i in range 24 {
+        p := "layers." + $i + "."
+        l := "l" + $i + "."
+        try o.copy(f, p + "norm_feed_forward1.weight", l + "nff1.g")
+        try o.copy(f, p + "norm_feed_forward1.bias", l + "nff1.bias")
+        try o.copy(f, p + "norm_self_att.weight", l + "natt.g")
+        try o.copy(f, p + "norm_self_att.bias", l + "natt.bias")
+        try o.copy(f, p + "norm_conv.weight", l + "nconv.g")
+        try o.copy(f, p + "norm_conv.bias", l + "nconv.bias")
+        try o.copy(f, p + "norm_feed_forward2.weight", l + "nff2.g")
+        try o.copy(f, p + "norm_feed_forward2.bias", l + "nff2.bias")
+        try o.copy(f, p + "norm_out.weight", l + "nout.g")
+        try o.copy(f, p + "norm_out.bias", l + "nout.bias")
+        try o.copy(f, p + "self_attn.pos_bias_u", l + "u")
+        try o.copy(f, p + "self_attn.pos_bias_v", l + "v_bias")
+    }
+    for k in ["0", "2", "3", "5", "6"] {
+        try o.copy(f, "pre_encode.conv." + k + ".weight", "c" + k)
+        try o.copy(f, "pre_encode.conv." + k + ".bias", "c" + k + "b")
+    }
+    try o.copy(f, "pre_encode.out.bias", "preout.b")
+}
+
+fn (o mut out&) decoder(f onnx.File&) ? Error {
+    scale := try f.Floats("prediction.embed.weight_scale") catch { error Error.Bad("embed") }
+    zp := try scalar(f, "prediction.embed.weight_zero_point")
+    v := try f.Bytes8("prediction.embed.weight_quantized") catch { error Error.Bad("embed") }
+    e := Array<F32>(v.Len())
+    for i in range v.Len(): e[i] = F32(v[i] - zp) * scale[0]
+    try o.floats("embed", e)
+    layer I64 = 0
+    for n in f.Nodes {
+        if n.Op != "DynamicQuantizeLSTM": continue
+        try o.product(f, n.Inputs[1], "w" + $layer, true)
+        try o.product(f, n.Inputs[2], "r" + $layer, true)
+        try o.copy(f, n.Inputs[3], "b" + $layer)
+        layer += 1
+    }
+    if layer != 2: error Error.Bad("two LSTM layers")
+}
+
+fn (o mut out&) joiner(f onnx.File&) ? Error {
+    for n in f.Nodes {
+        if n.Op != "MatMulInteger": continue
+        to := "jout"
+        if n.Outputs[0].StartsWith("/pred/"): to = "jpred"
+        else if n.Outputs[0].StartsWith("/enc/"): to = "jenc"
+        try o.product(f, n.Inputs[1], to, true)
+    }
+    try o.copy(f, "enc.bias", "jenc.b")
+    try o.copy(f, "pred.bias", "jpred.b")
+    try o.copy(f, "joint_net.2.bias", "jout.b")
+}
+
+# dir's encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx and tokens.txt into the file at path (the scratch file
+# goes in dir: a phone has no /tmp). Error.Bad: the files are not what they should be. os.Error: the disk (the four
+# files are untouched either way, and nothing half written stays)
+fn Convert(dir String&, path String&) ? Error, os.Error {
+    o := out()
+    o.w.ScratchDir = $dir
+    defer: o.w.Discard()                    # a Save that went through has removed its scratch file already
+    try o.gather(dir) catch Error e {
+        if o.full != "": error os.Error.Failed(o.full)
+        error e
+    } catch os.Error e { error e }
+    part := path + ".part"                  # renamed when whole: a conversion cut off leaves no model behind
+    try o.w.Save(part) catch os.Error e {
+        try os.Remove(part) catch { }
+        error e
+    }
+    try os.Rename(part, path)
+}
+
+fn (o mut out&) gather(dir String&) ? Error, os.Error {
+    o.w.ScratchDir = $dir
+    enc := try onnx.File.Load(dir + "/encoder.int8.onnx") catch onnx.OnnxError e { error Error.Bad($e) }
+    try o.encoder(enc)
+    dec := try onnx.File.Load(dir + "/decoder.int8.onnx") catch onnx.OnnxError e { error Error.Bad($e) }
+    try o.decoder(dec)
+    join_ := try onnx.File.Load(dir + "/joiner.int8.onnx") catch onnx.OnnxError e { error Error.Bad($e) }
+    try o.joiner(join_)
+    text := try os.ReadFile(dir + "/tokens.txt")
+    pieces := Vec<String>()
+    for line in String(text).Split("\n") {
+        parts := line.Split(" ")
+        if parts.Len() == 2: pieces.Push($parts[0])
+    }
+    o.w.Meta("tokens", pieces.Join("\n"))
+}
+
+test Convert "files that are no model are Error.Bad, and nothing but the four files stays" {
+    dir :~ os.MkTemp()!
+    for f in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]: os.WriteFile(dir + "/" + f, "junk")!
+    bad I64 = 0
+    try Convert(dir, dir + "/m") catch Error { bad = 1 } catch os.Error { bad = 2 }
+    assert bad == 1
+    assert os.ReadDir(dir)!.Len() == 4
+    os.RemoveAll(dir)!
+}
