@@ -323,8 +323,7 @@ fn (w mut Writer&) Bytes() Array<U8> ? os.Error {
     for i in range header.Len(): out[8 + i] = U8(header[i])
     if w.size > 0 {
         w.data.Clear()
-        f := try os.File.Open(w.scratch)
-        try readAt(f, 0, out[8 + header.Len():]) catch io.Error { error os.Error.Failed($w.scratch) }
+        try readScratch(w.scratch, out[8 + header.Len():])
         try os.Remove(w.scratch)
     }
     return out
@@ -351,13 +350,25 @@ fn (w mut Writer&) Save(path String&) ? os.Error {
     try f.Write(head) catch io.Error { error os.Error.Failed($path) }
     if w.size == 0: return
     w.data.Clear()                          # closed: every byte written is there to read
-    src := try os.File.Open(w.scratch)
-    for at in range 0, w.size, w.buf.Len() {
-        part :~ w.buf[:(w.size - at).Min(w.buf.Len())]
-        try readAt(src, at, part) catch io.Error { error os.Error.Failed($w.scratch) }
+    try copyScratch(w.scratch, w.size, w.buf, f, path)
+    try os.Remove(w.scratch)
+}
+
+# The scratch file is read in functions of their own so that it is closed when they return: Windows refuses to remove
+# a file that is still open (os.Error.Denied)
+fn readScratch(scratch String&, out mut Array<U8>&) ? os.Error {
+    src := try os.File.Open(scratch)
+    try readAt(src, 0, out) catch io.Error { error os.Error.Failed($scratch) }
+}
+
+# the scratch file's size bytes written to f (the file at "path"), a buffer at a time
+fn copyScratch(scratch String&, size I64, buf mut Array<U8>&, f mut os.File&, path String&) ? os.Error {
+    src := try os.File.Open(scratch)
+    for at in range 0, size, buf.Len() {
+        part :~ buf[:(size - at).Min(buf.Len())]
+        try readAt(src, at, part) catch io.Error { error os.Error.Failed($scratch) }
         try f.Write(part) catch io.Error { error os.Error.Failed($path) }
     }
-    try os.Remove(w.scratch)
 }
 
 # ---- reading ----
@@ -737,6 +748,18 @@ test File.Parse "refuses what is not a safetensors file, and a dtype it does not
     assert refuses(big, SafetensorsError.Malformed)
 }
 
+# Windows refuses to remove a file that is still open, so this fails there if Save holds its scratch file when it
+# removes it (the Odysx app's speech model, 2026-12-29). Linux cannot tell: run it as a Windows build
+test Writer.Save "the scratch file is closed and removed" {
+    w := Writer()
+    w.ScratchDir = "."
+    a mut Array<F32>& = Array<F32>[1.0, 2.0]
+    try w.Add("a", try tensor.Tensor<F32>.Over(a, 0, 2) catch { unreachable }) catch { assert false }
+    try w.Save("oann-checkpoint-save-test.safetensors") catch { assert false }
+    assert not os.Exists(w.scratch)
+    try os.Remove("oann-checkpoint-save-test.safetensors") catch { }
+}
+
 test File.Load "a saved file loads from disk" {
     try os.MkDirAll("build/io_checkpoint_files")
     w := Writer()
@@ -850,6 +873,13 @@ fn peakPages() I64 {
     return 0
 }
 
+# "big" of the file at path read into back; the file's "step" metadata
+fn loadBig(path String&, back mut tensor.Tensor<F32>&) String {
+    f := File.Load(path)!
+    f.Read("big", back)!
+    return String(f.Meta.Get("step")!)
+}
+
 test Writer.Save "saving and loading stream: 64 MB of tensors saved and read back raise the peak address space by a few buffers, not by the data" {
     n I64 = 1 << 24
     big := tensor.Tensor<F32>.Zeros(n / 1024, 1024)
@@ -863,11 +893,10 @@ test Writer.Save "saving and loading stream: 64 MB of tensors saved and read bac
     w.Meta("step", "7")
     w.Save(path)!
     saved := peakPages() - before
-    f := File.Load(path)!
-    f.Read("big", back)!
+    step := loadBig(path, back)          # in its own function: the file is closed before it is removed (Windows)
     loaded := peakPages() - before
     os.Remove(path)!
-    assert back.Flat()! == data and f.Meta.Get("step")! == "7"
+    assert back.Flat()! == data and step == "7"
     # the data is 16384 pages; a save that held it once more, or a load that read the file whole, would add that many
     assert saved < 2048 and loaded < 2048, "the peak grew by " + $saved + " pages saving and " + $loaded + " loading"
 }
