@@ -5,6 +5,10 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2026-12-29: saving a model works on Windows
+- `io/checkpoint`: `Save` and `Bytes` removed their scratch file while still holding it open. Linux allows that, Windows refuses (`os.Error.Denied`), so the Odysx PC app could never convert the new speech model: it redid the conversion at every start and left a 645 MB file behind. The reading now happens in functions of its own, which close the file.
+- Regression test `Writer.Save "the scratch file is closed and removed"`; it fails only in a Windows build: `olang test -target x86_64-windows-gnu io/checkpoint.olang` (runs under Wine).
+
 ## 2026-12-23: Whisper's encoder leaves nothing behind
 - `speech/whisper`: the encoder's passes are spawned directly instead of through lambdas: what a lambda given to a task captured was copied beside it and kept as long as the model, 8 KB a window (olang fault, reported). Found as slow growth in a program that listens all day. A test reads 300 windows and pins the memory.
 
