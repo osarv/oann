@@ -12,6 +12,7 @@ committed, as in `llm/`.
 | `whispervk.olang` | `Runner`: `Encode`, `Cross` and `Step` on a Vulkan device (kernels/vk, docs/vulkan.md; a build with `-define Vulkan=true`), checked against the CPU |
 | `transcribe.olang` | `Whisper`: the prompt and language detection, the logit rules (suppressed tokens, timestamp rules), greedy and beam decoding, `Cut` (segments), `Transcribe` (clips of any length), `Stream` (sound as it comes) |
 | `parakeet.olang` | NVIDIA's Parakeet TDT 0.6b v3 (CC-BY-4.0), offline, 25 European languages: `Parakeet.Load(file)`, `Transcribe(samples)`; FastConformer encoder, TDT decoding, INT8 products on the byte dot |
+| `hotword.olang` | words a transducer leans to: which written words sound like a hot word (`Propose`), its spellings in the model's pieces (`Spell`), and `Put`, the only place one enters the text |
 | `parakeetfile.olang` | `Convert(dir, path)`: the int8 ONNX export (sherpa-onnx) and tokens into one safetensors file |
 | `kws.olang` | the wake word: features, the network (`Spotter`), `Train`, `Detector` (a threshold over smoothed scores, a refractory second) |
 | `speak.olang` | `Voice.Load("en" or "sv")`, `Speak(text)`: our G2P (`g2p.olang`), then a Piper voice (`vits.olang`), samples at `Rate` (22050); `To16k` |
