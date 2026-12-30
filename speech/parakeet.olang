@@ -260,11 +260,14 @@ type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Ar
     Blocks mut Vec<Block>& = Vec<Block>()
     filters Array<F32>& = mel.Filters(Mels, 8000.0, Bins)
     ids mut Map<String, I64>& = Map<String, I64>()     # a piece's token, made at the first hot words
-    # how much less likely (nats) a hot word may be and still be written: Margin + PerLetter * its length - Slope *
-    # its sound distance (longer words are spelled from more pieces, so they lose more)
+    # how much less likely (nats) a hot word may be than what was heard and still be written (allowed): Margin +
+    # PerLetter * its length (up to Letters; longer words are spelled from more pieces and lose more) - Slope * its
+    # sound distance, and never over Most. Tuned on synthetic names and LibriSpeech dev with 40 to 44 hot words
     Margin F64 = -2.0
-    PerLetter F64 = 3.0
-    Slope F64 = 16.0
+    PerLetter F64 = 3.5
+    Letters I64 = 7
+    Slope F64 = 32.0
+    Most F64 = 25.0
     Trace mut Vec<String>& = Vec<String>()             # what the last pass asked of the model, for measuring
 }
 
@@ -833,16 +836,15 @@ fn (p Parakeet&) score(w mut Work&, o part&, h heard&, i I64, seq Vec<I64>&, anc
     return done
 }
 
-# one heard word: its tokens from..to (to not in; punctuation after it left out), lower case and as written
-type spoken struct(From I64, To I64, Low String, Raw String) {
+# one heard word, as a space parts the text: its letters' tokens from..to (to not in; none for punctuation alone), those
+# letters in lower case, the word as written, and where its tokens end
+type spoken struct(From I64, To I64, End I64, Low String, Raw String) {
     From
     To
+    End
     Low
     Raw
 }
-
-# a byte of a word: letters, digits, an apostrophe, and every byte of a letter above ASCII
-fn inWord(c Char) Bool { return c.IsLetter() or c.IsDigit() or c == '\'' or c >= Char(128) }
 
 fn (p Parakeet&) words(tokens Vec<I64>&) Vec<spoken> {
     out := Vec<spoken>()
@@ -850,44 +852,43 @@ fn (p Parakeet&) words(tokens Vec<I64>&) Vec<spoken> {
     for i < tokens.Len() {
         from := i
         to := i
+        low String = ""
         raw String = ""
         for {
             piece := p.Tokens[tokens[i]].Split("▁").Join("")
             word := false
-            for k in range piece.Len(): word = word or inWord(piece[k])
+            for k in range piece.Len(): word = word or hotword.InWord(piece[k])
+            raw = raw + piece
             if word {
-                raw = raw + piece
+                low = low + piece.ToLower()
                 to = i + 1
             }
             i++
             if i >= tokens.Len() or p.Tokens[tokens[i]].StartsWith("▁"): break
         }
-        if to > from: out.Push(spoken(from, to, String(raw.ToLower()), raw))
+        out.Push(spoken(from, to, i, low, raw))
     }
     return out
 }
 
-# a hot word put in place of heard words, and how much less (or more) likely the model finds it
-type trial struct(From I64, To I64, Tokens Vec<I64>&, Gain F64, Rank F64) {
-    From
-    To
-    Tokens
-    Gain
+# a swap the model's score holds up, and by how much
+type trial struct(Swap hotword.Swap&, Rank F64) {
+    Swap
     Rank
 }
 
-# the heard tokens with the hot words that hold up: each near-sounding place is scored as heard and as the hot word,
+# the hot words that hold up in what was heard: each near-sounding place is scored as heard and as the hot word,
 # and the best ones that do not overlap are taken where the hot word is at most p.Margin less likely (in nats)
-fn (p mut Parakeet&) lean(w mut Work&, h heard&, hot Vec<String>&) Vec<I64> {
+fn (p mut Parakeet&) lean(w mut Work&, h heard&, words Vec<spoken>&, hot Vec<String>&) Vec<hotword.Swap> {
     if p.ids.Len() == 0 {
         for i in range Vocab - 1: p.ids.Put(p.Tokens[i], i)
     }
-    words := p.words(h.Tokens)
     low := Vec<String>()
-    for x in words: low.Push(x.Low)
+    for x in words: low.Push(String(x.Low))
     n := h.Tokens.Len()
     asks := p.asks(words, low, hot)
-    if asks.Len() == 0: return h.Tokens
+    picked := Vec<hotword.Swap>()
+    if asks.Len() == 0: return picked
     tokens := Map<I64, Bool>()
     for e in h.Likely: tokens.Put(e.Key, true)
     for t in h.Tokens: tokens.Put(t, true)
@@ -911,46 +912,29 @@ fn (p mut Parakeet&) lean(w mut Work&, h heard&, hot Vec<String>&) Vec<I64> {
         for k in range i, j + 1 if anchor else j: was.Push(h.Tokens[k])
         base := p.score(w, o, h, i, was, anchor, t0, t1)
         best := Never
-        said := Vec<I64>()
         for way in asks[a].Ways {
             seq := Vec<I64>()
             for t in way: seq.Push(t)
             if anchor: seq.Push(h.Tokens[j])
             got := p.score(w, o, h, i, seq, anchor, t0, t1)
-            if got <= best: continue
-            best = got
-            said.Clear()
-            for t in way: said.Push(t)
+            best = best.Max(got)
         }
-        if said.Len() == 0: continue
+        if best <= Never: continue
         gain := best - base
-        over := gain + p.Margin + p.PerLetter * F64(word.Len()) - p.Slope * swap.Far
+        allowed := (p.Margin + p.PerLetter * F64(word.Len().Min(p.Letters)) - p.Slope * swap.Far).Min(p.Most)
+        over := gain + allowed
         p.Trace.Push(first.Raw + ".." + last.Raw + " > " + word + " " + $gain + " far " + $swap.Far)
         if over < 0.0: continue
-        keep := Vec<I64>()
-        for t in said: keep.Push(t)
-        trials.Push(trial(i, j, keep, gain, over))
+        trials.Push(trial(hotword.Swap(swap.From, swap.To, swap.Hot, swap.Far), over))
     }
-    taken := Array<I64>(n)            # 1 + the trial whose words stand here
-    for {
-        pick I64 = -1
-        for k in range trials.Len() {
-            free := true
-            for x in range trials[k].From, trials[k].To: free = free and taken[x] == 0
-            if free and (pick < 0 or trials[k].Rank > trials[pick].Rank): pick = k
-        }
-        if pick < 0: break
-        for x in range trials[pick].From, trials[pick].To: taken[x] = pick + 1
+    trials.Sort(fn(a trial, b trial) Bool { return a.Rank > b.Rank })
+    for t in trials {
+        x :~ t.Swap
+        free := true
+        for y in picked: free = free and (x.To <= y.From or y.To <= x.From)
+        if free: picked.Push(hotword.Swap(x.From, x.To, x.Hot, x.Far))
     }
-    out := Vec<I64>()
-    for x in range n {
-        if taken[x] == 0 {
-            out.Push(h.Tokens[x])
-        } else if x == trials[taken[x] - 1].From {
-            for t in trials[taken[x] - 1].Tokens: out.Push(t)
-        }
-    }
-    return out
+    return picked
 }
 
 # one question for the model: may Word stand at Swap's heard words, spelled in one of Ways
@@ -978,8 +962,7 @@ fn (p Parakeet&) asks(words Vec<spoken>&, low Vec<String>&, hot Vec<String>&) Ve
             if a.Swap.Hot == swap.Hot and a.Swap.From < swap.To and swap.From < a.Swap.To: seen++
         }
         if seen >= 2: continue
-        word String = hot[swap.Hot]
-        if words[swap.From].Raw[0].IsUpper() and word[0].IsLower(): word = word[:1].ToUpper() + word[1:]
+        word := hotword.Cased(hot[swap.Hot], words[swap.From].Raw)
         ways := hotword.Spell(word, p.ids, Spellings)
         if ways.Len() > 0: out.Push(ask(hotword.Swap(swap.From, swap.To, swap.Hot, swap.Far), word, ways))
     }
@@ -1012,7 +995,17 @@ fn (p mut Parakeet&) Transcribe(x Array<F32>&, hot Vec<String>& = Vec<String>())
     h := p.decode(w, enc, T)
     p.Trace.Clear()
     if hot.Len() == 0 or h.Tokens.Len() == 0: return p.Text(h.Tokens.ToArray())
-    return p.Text(p.lean(w, h, hot).ToArray())
+    words := p.words(h.Tokens)
+    picked := p.lean(w, h, words, hot)
+    if picked.Len() == 0: return p.Text(h.Tokens.ToArray())
+    said := Vec<String>()
+    for s in words: said.Push(String(s.Raw))
+    out String = ""
+    for word in hotword.Put(said, hot, picked) {
+        if word.Len() == 0: continue
+        out = out + " " + word
+    }
+    return String(out.Trim())
 }
 
 test Q "a product on INT8 is the plain arithmetic of its quantized rows, the biased form and the split over tasks too" {
