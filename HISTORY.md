@@ -6,6 +6,7 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 come from those files (the local git history starts later).
 
 ## 2026-12-30: Parakeet leans to hot words
+- 2026-12-30: speech: numbers with several points (0.1.4110, dates, addresses) no longer index outside the digit table; a Piper voice no longer refuses a sentence over a dash, ellipsis or curly quote; gemm counts cores on Android (sysconf 97). Found by the review of Odysx's own voice on the phone.
 - `speech/hotword.olang` and `Parakeet.Transcribe(x, hot)` (Oscar: dictation misses rare words that show up in the context, also words outside the vocabulary, and must never start writing its own). After the greedy pass, places whose words sound like a hot word are read both ways and scored by the transducer's likelihood over the frames; the hot word is written where it is not much less likely. It only replaces written words, so silence stays silence. Greedy bias during decoding was not built: it cannot take back a half-written word and can write words that were not there.
 - Measured (after the review fixes): synthetic voices, rare and made-up names 22 to 80 of 104 right, two wrong hot words; LibriSpeech test-clean (300 clips, 40 distractors each) 347 to 416 of 443, words wrong 3.15 to 1.95 %; noise clips unchanged; about 0.07 s more per clip on 4 x86 cores. Other voices and names not tuned on, measured before the review fixes: 23 to 57 of 63. A phone was not timed.
 

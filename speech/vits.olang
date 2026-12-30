@@ -613,6 +613,15 @@ fn (s Symbols&) of(ch String&) Array<I32> ? ModelError {
     return try s.Ids.Get(key) catch { error ModelError.Unsupported("no symbol " + ch) }
 }
 
+# punctuation the G2P keeps (speech/g2p) that a Piper voice may not have: never a reason to lose the sentence
+unsaid Array<String> = Array<String>["—", "…", "“", "”", "«", "»", "¿", "¡", "[", "]", "{", "}", "(", ")", "\""]
+
+# what of ch the voice is given: a mark a Piper voice has no symbol for is left out, a dash or an ellipsis a comma
+fn (s Symbols&) said(ch String&) String {
+    if not s.Piper or s.Ids.Has(ch) or not (ch in unsaid): return String(ch)
+    return String("," if ch == "—" or ch == "…" else "")
+}
+
 # the ids of IPA text, a character (code point) at a time
 fn (s Symbols&) Encode(ipa String&) Array<I32> ? ModelError {
     out := Vec<I32>()
@@ -624,9 +633,11 @@ fn (s Symbols&) Encode(ipa String&) Array<I32> ? ModelError {
     at I64 = 0
     for at < ipa.Len() {
         _, n := try utf8.Decode(ipa, at) catch { error ModelError.Malformed("text that is not UTF-8") }
-        for v in try s.of(String(ipa[at:at + n])): out.Push(v)
-        for v in gap: out.Push(v)
+        ch := s.said(String(ipa[at:at + n]))
         at += n
+        if ch == "": continue
+        for v in try s.of(ch): out.Push(v)
+        for v in gap: out.Push(v)
     }
     if s.Piper {
         for v in try s.of("$"): out.Push(v)
@@ -1214,3 +1225,10 @@ test Model "Piper's voices: durations equal to onnxruntime's, the waveform withi
     }
 }
 
+
+test "a mark a Piper voice has no symbol for never loses the sentence: a dash or ellipsis pauses as a comma" {
+    s := Symbols(true)
+    for i, ch in Array<String>["_", "^", "$", "a", ",", " "]: s.Ids.Put(ch, Array<I32>[I32(i)])
+    assert s.Encode("a — a…")!.Len() == s.Encode("a , a,")!.Len()
+    assert s.Encode("“a”")!.Len() == s.Encode("a")!.Len()
+}
