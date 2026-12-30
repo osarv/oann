@@ -10,8 +10,10 @@ fn Key(word String&) String {
     last := Char(0)
     n := word.Len()
     i I64 = 0
+    letters := false
     for i < n {
         c := word[i].ToLower()
+        letters = letters or c.IsLower() or c >= Char(128)
         next := word[i + 1].ToLower() if i + 1 < n else Char(0)
         i++
         if c >= Char(128) or c in "aeiouy" or (c == 'w' and next not in "aeiouy") {
@@ -19,7 +21,7 @@ fn Key(word String&) String {
         } else if not c.IsLower() and not c.IsDigit() {
             continue
         } else if c == 'p' and next == 'h' {
-            c = 'f'
+            c = 'v'                                  # as "f" is
             i++
         } else if c == 'c' {
             c = 's' if next in "eiy" else 'k'
@@ -43,7 +45,7 @@ fn Key(word String&) String {
         if c != last: out.PushChar(c)
         last = c
     }
-    return out.ToString()
+    return out.ToString() if letters else String("")
 }
 
 # the edits from a to b over the longer's length: 0 the same, 1 nothing alike
@@ -68,6 +70,7 @@ fn Distance(a String&, b String&) F64 {
 # the ways to spell " word" in pieces (a piece's place in `pieces` is its token; "▁" marks a word's start), the
 # fewest pieces first, at most `most`; none when the pieces cannot spell it
 fn Spell(word String&, pieces Map<String, I64>&, most I64 = 4) Vec<Vec<I64>> {
+    if word.Len() == 0: return Vec<Vec<I64>>()
     s := "▁" + word
     n := s.Len()
     # ways[i]: spellings of s[i:], the shortest few
@@ -76,7 +79,7 @@ fn Spell(word String&, pieces Map<String, I64>&, most I64 = 4) Vec<Vec<I64>> {
     ways.RefMut(n).Push(Vec<I64>())
     for k in range n {
         i := n - 1 - k
-        for j in range i + 1, (i + 16).Min(n) + 1 {
+        for j in range i + 1, (i + 32).Min(n) + 1 {
             t := try pieces.Get(String(s[i:j])) catch { continue }
             for r in range ways[j].Len() {
                 way := Vec<I64>()
@@ -125,8 +128,8 @@ fn Propose(heard Vec<String>&, hot Vec<String>&) Vec<Swap> {
             joined = joined + heard[to - 1]
             k := Key(joined)
             for i in range hot.Len() {
-                if joined == String(hot[i].ToLower()): continue
-                if k.Len() * 2 < keys[i].Len() - 1 or k.Len() > 2 * keys[i].Len() + 1: continue
+                if hot[i].Len() == 0 or to - from == 1 and joined == String(hot[i].ToLower()): continue
+                if k.Len() * 5 < keys[i].Len() * 2 or keys[i].Len() * 5 < k.Len() * 2: continue    # further than Reach
                 d := Distance(k, keys[i])
                 if d <= Reach and Needed(heard, from, to, keys[i], d): out.Push(Swap(from, to, i, d))
             }
@@ -151,11 +154,18 @@ fn Needed(heard Vec<String>&, from I64, to I64, key String&, d F64) Bool {
 # a byte of a word: letters, digits, an apostrophe, and every byte of a letter above ASCII
 fn InWord(c Char) Bool { return c.IsLetter() or c.IsDigit() or c == '\'' or c >= Char(128) }
 
+# the bytes of punctuation at w[i]: 1 for an ASCII sign or space, 3 for a curly quote, dash or ellipsis, 0 for a letter
+fn punct(w String&, i I64) I64 {
+    if not InWord(w[i]): return 1
+    if i + 2 < w.Len() and w[i] == Char(226) and w[i + 1] == Char(128): return 3
+    return 0
+}
+
 # hot word as it is written where `over` was heard: as given, its first letter upper case where over's is
 fn Cased(word String&, over String&) String {
     if word.Len() == 0: return String(word)
     i I64 = 0
-    for i < over.Len() and not InWord(over[i]): i++
+    for i < over.Len() and punct(over, i) > 0: i += punct(over, i)
     if i < over.Len() and over[i].IsUpper() and word[0].IsLower(): return word[:1].ToUpper() + word[1:]
     return String(word)
 }
@@ -163,6 +173,7 @@ fn Cased(word String&, over String&) String {
 # heard with each picked swap done, the punctuation around the replaced run kept: the only place a hot word gets into
 # the text. A swap out of range, of an empty hot word, or over words already replaced is left out
 fn Put(heard Vec<String>&, hot Vec<String>&, picked Vec<Swap>&) Vec<String> {
+    if heard.Len() == 0: return Vec<String>()   # silence stays silence
     taken := Array<I64>(heard.Len())            # 1 + the swap whose word stands here
     for k in range picked.Len() {
         x :~ picked[k]
@@ -184,9 +195,15 @@ fn Put(heard Vec<String>&, hot Vec<String>&, picked Vec<Swap>&) Vec<String> {
         first := heard[x.From]
         last := heard[x.To - 1]
         a I64 = 0
-        for a < first.Len() and not InWord(first[a]): a++
+        for a < first.Len() and punct(first, a) > 0: a += punct(first, a)
         z := last.Len()
-        for z > 0 and not InWord(last[z - 1]): z--
+        for z > 0 {
+            back I64 = 1 if not InWord(last[z - 1]) else (3 if z >= 3 and punct(last, z - 3) == 3 else 0)
+            if back == 0: break
+            z -= back
+        }
+        if a >= first.Len(): a = 0              # nothing but punctuation: it is replaced, not doubled
+        if z <= 0: z = last.Len()
         out.Push(first[:a] + Cased(hot[x.Hot], first) + last[z:])
     }
     return out
@@ -197,6 +214,10 @@ test Put "a picked run becomes the hot word, punctuation kept; bad swaps change 
     hot := Vec<String>["kajplats", ""]
     got := Put(heard, hot, Vec<Swap>[Swap(1, 3, 0, 0.0), Swap(2, 4, 0, 0.0), Swap(0, 9, 0, 0.0), Swap(3, 4, 1, 0.0)])
     assert got.Len() == 3 and got[0] == "The" and got[1] == "Kajplats," and got[2] == "now"
+    signs := Put(Vec<String>["“Cadge", "blitz”"], hot, Vec<Swap>[Swap(0, 2, 0, 0.0)])
+    assert signs.Len() == 1 and signs[0] == "“Kajplats”"
+    bare := Put(Vec<String>["..."], hot, Vec<Swap>[Swap(0, 1, 0, 0.0)])
+    assert bare[0] == "kajplats"
     assert Put(Vec<String>(), hot, Vec<Swap>[Swap(0, 1, 0, 0.0)]).Len() == 0
 }
 
@@ -213,7 +234,7 @@ test Spell "the fewest pieces first; what the pieces cannot spell has none" {
     for i, s in Array<String>["▁", "▁El", "dprov", "d", "prov", "E", "l"]: p.Put(s, i)
     w := Spell("Eldprov", p)
     assert w.Len() >= 2 and w[0].Len() == 2 and w[0][0] == 1 and w[0][1] == 2
-    assert Spell("Zq", p).Len() == 0
+    assert Spell("Zq", p).Len() == 0 and Spell("", p).Len() == 0
 }
 
 test Propose "a near run of words is proposed, the hot word itself is not" {
@@ -223,5 +244,10 @@ test Propose "a near run of words is proposed, the hot word itself is not" {
     for x in s: found = found or (x.From == 1 and x.To == 3)
     assert found
     assert Propose(Vec<String>["kajplats"], Vec<String>["Kajplats"]).Len() == 0
+    split := false
+    for x in Propose(Vec<String>["kaj", "plats"], Vec<String>["Kajplats"]): split = split or x.To - x.From == 2
+    assert split
+    assert Propose(Vec<String>["."], Vec<String>[""]).Len() == 0
+    assert Key("123") == "" and Key("phone") == Key("fone")
     for x in Propose(Vec<String>["the", "numbness"], Vec<String>["Numbness"]): assert x.To - x.From == 1
 }

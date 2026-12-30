@@ -1,0 +1,119 @@
+# The hotword promises of guarantees.eldprov tried on random words (spec thread, blind), for those Eldprov answers UNKNOWN.
+# From oann's root: cp it there, `olang hotwordtry.olang`; prints each broken promise once and a count.
+import "speech/hotword"
+
+type Dice struct(s I64) { s }
+fn (d mut Dice&) Roll(n I64) I64 {
+    d.s = (d.s * 1103515245 + 12345) % 2147483648
+    return (d.s / 65536) % n
+}
+
+broken mut Vec<String> = Vec<String>()
+fn must(ok Bool, what String&) {
+    if ok or what in broken: return
+    broken.Push(what)
+    Println("BROKEN: " + what)
+}
+
+fn word(d mut Dice&) String {
+    known := Vec<String>["", "odysx", "Odysx", "odix", "oh", "disks", "Kajplats", "cadge", "platz", "the", "a", "42", "...", "-", "'", "å", "Öland", "disks.", " ", "\"eldprov,", "eld", "proof", "New York", "日本", "x"]
+    if d.Roll(3) > 0: return known[d.Roll(known.Len())]
+    letters := "abcdeiklmnoprstuyxzABKO09.,'- "
+    s := ""
+    for _ in range d.Roll(9) {
+        at := d.Roll(letters.Len())
+        s += letters[at:at + 1]
+    }
+    return s
+}
+fn words(d mut Dice&, most I64) Vec<String> {
+    v := Vec<String>()
+    for _ in range d.Roll(most + 1): v.Push(word(d))
+    return v
+}
+fn same(a Vec<String>&, b Vec<String>&) Bool {
+    if a.Len() != b.Len(): return false
+    for i, x in a { if x != b[i]: return false }
+    return true
+}
+fn from(w String&, heard Vec<String>&, hot Vec<String>&) Bool {
+    if w in heard: return true
+    for h in hot {
+        if h.Len() == 0: continue
+        if w.Contains(h): return true
+        for v in heard { if w.Contains(hotword.Cased(h, v)): return true }
+    }
+    return false
+}
+
+fn put(d mut Dice&, heard Vec<String>&, hot Vec<String>&, picked Vec<hotword.Swap>&) {
+    r := hotword.Put(heard, hot, picked)
+    must(heard.Len() > 0 or r.Len() == 0, "Put: silence stays silence")
+    must(r.Len() <= heard.Len(), "Put: never more words than were heard")
+    must((picked.Len() > 0 and hot.Len() > 0) or same(r, heard), "Put: nothing to put in, the text as heard")
+    for w in r: must(from(w, heard, hot), "Put: a word neither heard nor in the list")
+}
+
+fn main() {
+    d := Dice(20261230)
+    swaps I64 = 0
+    rows I64 = 0
+    for _ in range 20000 {
+        heard := words(d, 8)
+        hot := words(d, 5)
+        ps := hotword.Propose(heard, hot)
+        swaps += ps.Len()
+        for s in ps {
+            must(0 <= s.From and s.From < s.To and s.To <= heard.Len() and s.To <= s.From + 3, "Propose: place of the swap")
+            inside := 0 <= s.Hot and s.Hot < hot.Len()
+            must(inside, "Propose: hot word of the swap")
+            if inside: must(hot[s.Hot].Len() > 0, "Propose: an empty hot word")
+            must(s.Far >= 0.0 and s.Far <= 0.6, "Propose: how far")
+        }
+        put(d, heard, hot, ps)
+        wild := Vec<hotword.Swap>()
+        for _ in range d.Roll(6) {
+            wild.Push(hotword.Swap(d.Roll(13) - 2, d.Roll(13) - 2, d.Roll(9) - 2, 0.1))
+        }
+        put(d, heard, hot, wild)
+
+        a := word(d)
+        b := word(d)
+        far := hotword.Distance(a, b)
+        must(far >= 0.0 and far <= 1.0, "Distance: between 0 and 1")
+        must(hotword.Distance(a, a) == 0.0, "Distance: 0 for the same")
+        if (a.Len() == 0) != (b.Len() == 0): must(far == 1.0, "Distance: 1 when one is empty")
+        key := hotword.Key(a)
+        letters := false
+        for i in range a.Len() { if a[i:i + 1] not in Vec<String>[".", ",", "!", "?", "'", "-", " "]: letters = true }
+        must(letters or key.Len() == 0, "Key: empty when nothing to say")
+        for i in range key.Len(): must("abcdefghijklmnopqrstuvwxyz0123456789".Contains(key[i:i + 1]), "Key: only a-z and digits")
+        must(hotword.Key("42").Len() == 0, "Key: empty for digits")
+        must(hotword.Cased(a, b).Len() == a.Len(), "Cased: same length")
+        must(hotword.Cased(a, "") == a, "Cased: the word when over is empty")
+
+        pieces := Map<String, I64>()
+        for i, p in Vec<String>["▁", "o", "d", "y", "s", "x", "▁od", "▁o", "ys", "ysx", "dy", "▁the", "a", "e"] {
+            if d.Roll(4) > 0: pieces.Put(p, i + 100)
+        }
+        most := d.Roll(7) - 1
+        target := "odysx" if d.Roll(2) == 0 else a
+        ways := hotword.Spell(target, pieces, most)
+        rows += ways.Len()
+        must(ways.Len() <= (most if most > 0 else 0), "Spell: at most most")
+        must(target.Len() > 0 or ways.Len() == 0, "Spell: an empty word")
+        for w in ways {
+            must(w.Len() > 0, "Spell: an empty spelling")
+            text := ""
+            for t in w {
+                there := false
+                for e in pieces { if e.Value == t { there = true
+                    text += e.Key } }
+                must(there, "Spell: a token the model does not have")
+            }
+            must(text == "▁" + target, "Spell: the pieces make another word")
+        }
+    }
+    must(swaps > 0 and rows > 0, "this test: no swap or no spelling was ever tried")
+    Println($broken.Len() + " broken; " + $swaps + " swaps and " + $rows + " spellings looked at")
+}
