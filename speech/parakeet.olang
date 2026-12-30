@@ -10,6 +10,10 @@
 #
 #   Parakeet.Load(path)          the converted file
 #   p.Transcribe(x)              16 kHz mono samples, in the text
+#   p.Transcribe(x, hot)         ... leaning to the words in `hot` (names on screen, taught words), spelled as written
+#                                there: each may only replace words the model wrote that sound alike, and only where the
+#                                model's own score on the sound says it nearly as well (hotword.Propose, then the
+#                                transducer's likelihood of the two readings). Silence gets no words from it
 #
 # Exact against onnxruntime up to the input quantization (the reference's is per tensor, this one per row).
 
@@ -19,6 +23,7 @@ import "../kernels/elem"
 import "../kernels/gemm"
 import "../kernels/mat"
 import "../tensor"
+import "hotword"
 import "mel"
 
 type Error error {
@@ -254,6 +259,13 @@ type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Ar
     JoinOut
     Blocks mut Vec<Block>& = Vec<Block>()
     filters Array<F32>& = mel.Filters(Mels, 8000.0, Bins)
+    ids mut Map<String, I64>& = Map<String, I64>()     # a piece's token, made at the first hot words
+    # how much less likely (nats) a hot word may be and still be written: Margin + PerLetter * its length - Slope *
+    # its sound distance (longer words are spelled from more pieces, so they lose more)
+    Margin F64 = -2.0
+    PerLetter F64 = 3.0
+    Slope F64 = 16.0
+    Trace mut Vec<String>& = Vec<String>()             # what the last pass asked of the model, for measuring
 }
 
 # the model of the converted file, its products on `threads` tasks
@@ -603,6 +615,19 @@ type state struct() {
     c0 mut Array<F32>& = Array<F32>(Pred)
     h1 mut Array<F32>& = Array<F32>(Pred)
     c1 mut Array<F32>& = Array<F32>(Pred)
+    out mut Array<F32>& = Array<F32>(Pred)     # the network's output for the joiner
+}
+
+fn (s state&) copy() state {
+    c := state()
+    for i in range Pred {
+        c.h0[i] = s.h0[i]
+        c.c0[i] = s.c0[i]
+        c.h1[i] = s.h1[i]
+        c.c1[i] = s.c1[i]
+        c.out[i] = s.out[i]
+    }
+    return c
 }
 
 # one LSTM step (gates i, o, f, c): h and c move on over x
@@ -630,27 +655,58 @@ fn (p Parakeet&) predict(w mut Work&, s mut state&, t I64, out mut Array<F32>&) 
     w.Mul(out, s.h1, 1, p.JoinPred)
 }
 
-# the text of mel features
-fn (p mut Parakeet&) decode(x Array<F32>&, T I64) Array<I64> {
-    w := Work(p.Threads)
+# what a greedy pass heard: its tokens, the frame each was written at and the frame the pass stood at after it, and the
+# prediction network after every token (before[i]: after i of them), for scoring other readings of the same sound
+type heard struct(Enc Array<F32>&, T I64) {
+    Enc
+    T
+    Tokens mut Vec<I64>& = Vec<I64>()
+    At mut Vec<I64>& = Vec<I64>()
+    After mut Vec<I64>& = Vec<I64>()
+    before mut Vec<state>& = Vec<state>()
+    Likely mut Map<I64, Bool>& = Map<I64, Bool>()     # the few likeliest tokens at each step: what else was in the running
+}
+
+Also I64 = 8               # ... so many a step
+
+# a step's likeliest tokens into seen
+fn likeliest(seen mut Map<I64, Bool>&, logits Array<F32>&) {
+    least F32 = 1e30
+    for _ in range Also {
+        best I64 = -1
+        for i in range Vocab - 1 {
+            if logits[i] < least and (best < 0 or logits[i] > logits[best]): best = i
+        }
+        if best < 0: return
+        seen.Put(best, true)
+        least = logits[best]
+    }
+}
+
+# the greedy pass over encoded frames x [T x Dim]
+fn (p Parakeet&) decode(w mut Work&, x Array<F32>&, T I64) heard {
     enc := Array<F32>(T * Pred)
     w.Mul(enc, x, T, p.JoinEnc)
     s := state()
-    pred := Array<F32>(Pred)
-    p.predict(w, s, Blank, pred)
+    p.predict(w, s, Blank, s.out)
+    got := heard(enc, T)
+    got.before.Push(s.copy())
     joint := Array<F32>(Pred)
     logits := Array<F32>(Vocab + Durations)
-    out := Vec<I64>()
     here I64 = 0              # tokens at this frame
     t I64 = 0
     for t < T {
-        for i in range Pred: joint[i] = (enc[t * Pred + i] + pred[i]).Max(0.0)
+        for i in range Pred: joint[i] = (enc[t * Pred + i] + s.out[i]).Max(0.0)
         w.Mul(logits, joint, 1, p.JoinOut)
         y := argmax(logits, 0, Vocab)
         skip := argmax(logits, Vocab, Vocab + Durations) - Vocab
-        if y != Blank {
-            out.Push(y)
-            p.predict(w, s, y, pred)
+        wrote := y != Blank
+        likeliest(got.Likely, logits)
+        if wrote {
+            got.Tokens.Push(y)
+            got.At.Push(t)
+            p.predict(w, s, y, s.out)
+            got.before.Push(s.copy())
             here += 1
         }
         if skip > 0: here = 0
@@ -663,8 +719,271 @@ fn (p mut Parakeet&) decode(x Array<F32>&, T I64) Array<I64> {
             skip = 1
         }
         t += skip
+        if wrote: got.After.Push(t)
     }
-    return out.ToArray()
+    return got
+}
+
+# ---- hot words: another reading of the same sound, scored ----
+
+Never F64 = -1e30
+
+fn logAdd(a F64, b F64) F64 {
+    top := a.Max(b)
+    if top <= Never: return Never
+    return top + ((a - top).Exp() + (b - top).Exp()).Log()
+}
+
+# the log of the sum of the exponentials of a[from : to]
+fn logSum(a Array<F32>&, from I64, to I64) F64 {
+    top := F64(a[argmax(a, from, to)])
+    s F64 = 0.0
+    for i in range from, to: s += (F64(a[i]) - top).Exp()
+    return top + s.Log()
+}
+
+# the joiner's output layer cut down to the tokens a comparison can turn on (those of the readings and those likely at
+# some step): the softmax over them is all but the whole one's, at a twentieth of the work
+type part struct(Out Q&, Width I64, at Map<I64, I64>&) {
+    Out
+    Width
+    at
+}
+
+fn (o part&) column(token I64) I64 { return try o.at.Get(token) catch { return 0 } }
+
+fn (p Parakeet&) cut(tokens Map<I64, Bool>&) part {
+    rows := Vec<I64>()
+    for e in tokens {
+        if e.Key != Blank: rows.Push(e.Key)
+    }
+    rows.Push(Blank)
+    V := rows.Len()
+    for d in range Durations: rows.Push(Vocab + d)
+    n := p.JoinOut.In
+    weights := Array<I8>(rows.Len() * n)
+    at := Map<I64, I64>()
+    for k in range rows.Len() {
+        for j in range n: weights[k * n + j] = p.JoinOut.W[rows[k] * n + j]
+        at.Put(rows[k], k)
+    }
+    q := Q(n, rows.Len(), weights, p.JoinOut.S, p.JoinOut.Off)
+    q.Bias ~ Array<F32>(rows.Len())
+    for k in range rows.Len(): q.Bias[k] = p.JoinOut.Bias[rows[k]]
+    q.Sum()
+    return part(q, V, at)
+}
+
+# the log-likelihood the model gives the frames t0 .. t1 reading seq after the first i tokens heard: every way through
+# them of blanks and seq's tokens, each with its frame step. With `anchor` seq's last token is one already heard after
+# the replaced words, and a way ends where it writes it; without, seq ends the clip and a way ends past the last frame
+fn (p Parakeet&) score(w mut Work&, o part&, h heard&, i I64, seq Vec<I64>&, anchor Bool, t0 I64, t1 I64) F64 {
+    U := seq.Len()
+    states := U if anchor else U + 1
+    frames := t1 - t0
+    if frames <= 0: return Never
+    s := h.before[i].copy()
+    joint := Array<F32>(states * frames * Pred)
+    for u in range states {
+        if u > 0: p.predict(w, s, seq[u - 1], s.out)
+        for f in range frames {
+            at := (u * frames + f) * Pred
+            for k in range Pred: joint[at + k] = (h.Enc[(t0 + f) * Pred + k] + s.out[k]).Max(0.0)
+        }
+    }
+    V := o.Width                  # o's rows: the tokens, blank the last of them, then the durations
+    W := V + Durations
+    logits := Array<F32>(states * frames * W)
+    w.Mul(logits, joint, states * frames, o.Out)
+    wide := frames + Durations
+    alpha := Array<F64>((U + 1) * wide)
+    for k in range alpha.Len(): alpha[k] = Never
+    alpha[0] = 0.0
+    done F64 = Never
+    skip := Array<F64>(Durations)
+    for f in range frames {
+        for u in range U + 1 {
+            a := alpha[u * wide + f]
+            if a <= Never or u >= states: continue
+            r := (u * frames + f) * W
+            all := logSum(logits, r, r + V)
+            over := logSum(logits, r + V, r + W)
+            for d in range Durations: skip[d] = F64(logits[r + V + d]) - over
+            if u < U {
+                lp := a + F64(logits[r + o.column(seq[u])]) - all
+                for d in range Durations {
+                    if anchor and u == U - 1 {
+                        done = logAdd(done, lp + skip[d])
+                    } else {
+                        at := (u + 1) * wide + f + d
+                        alpha[at] = logAdd(alpha[at], lp + skip[d])
+                    }
+                }
+            }
+            blank := a + F64(logits[r + V - 1]) - all
+            for d in range Durations {
+                at := u * wide + f + d.Max(1)
+                alpha[at] = logAdd(alpha[at], blank + skip[d])
+            }
+        }
+    }
+    if not anchor {
+        for f in range frames, wide: done = logAdd(done, alpha[U * wide + f])
+    }
+    return done
+}
+
+# one heard word: its tokens from..to (to not in; punctuation after it left out), lower case and as written
+type spoken struct(From I64, To I64, Low String, Raw String) {
+    From
+    To
+    Low
+    Raw
+}
+
+# a byte of a word: letters, digits, an apostrophe, and every byte of a letter above ASCII
+fn inWord(c Char) Bool { return c.IsLetter() or c.IsDigit() or c == '\'' or c >= Char(128) }
+
+fn (p Parakeet&) words(tokens Vec<I64>&) Vec<spoken> {
+    out := Vec<spoken>()
+    i I64 = 0
+    for i < tokens.Len() {
+        from := i
+        to := i
+        raw String = ""
+        for {
+            piece := p.Tokens[tokens[i]].Split("▁").Join("")
+            word := false
+            for k in range piece.Len(): word = word or inWord(piece[k])
+            if word {
+                raw = raw + piece
+                to = i + 1
+            }
+            i++
+            if i >= tokens.Len() or p.Tokens[tokens[i]].StartsWith("▁"): break
+        }
+        if to > from: out.Push(spoken(from, to, String(raw.ToLower()), raw))
+    }
+    return out
+}
+
+# a hot word put in place of heard words, and how much less (or more) likely the model finds it
+type trial struct(From I64, To I64, Tokens Vec<I64>&, Gain F64, Rank F64) {
+    From
+    To
+    Tokens
+    Gain
+    Rank
+}
+
+# the heard tokens with the hot words that hold up: each near-sounding place is scored as heard and as the hot word,
+# and the best ones that do not overlap are taken where the hot word is at most p.Margin less likely (in nats)
+fn (p mut Parakeet&) lean(w mut Work&, h heard&, hot Vec<String>&) Vec<I64> {
+    if p.ids.Len() == 0 {
+        for i in range Vocab - 1: p.ids.Put(p.Tokens[i], i)
+    }
+    words := p.words(h.Tokens)
+    low := Vec<String>()
+    for x in words: low.Push(x.Low)
+    n := h.Tokens.Len()
+    asks := p.asks(words, low, hot)
+    if asks.Len() == 0: return h.Tokens
+    tokens := Map<I64, Bool>()
+    for e in h.Likely: tokens.Put(e.Key, true)
+    for t in h.Tokens: tokens.Put(t, true)
+    for a in asks {
+        for way in a.Ways {
+            for t in way: tokens.Put(t, true)
+        }
+    }
+    o := p.cut(tokens)
+    trials := Vec<trial>()
+    for a in range asks.Len() {
+        swap :~ asks[a].Swap
+        word :~ asks[a].Word
+        first :~ words[swap.From]
+        last :~ words[swap.To - 1]
+        i, j := first.From, last.To
+        anchor := j < n
+        t0 := h.After[i - 1] if i > 0 else 0
+        t1 := (h.At[j] + 3).Min(h.T) if anchor else h.T
+        was := Vec<I64>()
+        for k in range i, j + 1 if anchor else j: was.Push(h.Tokens[k])
+        base := p.score(w, o, h, i, was, anchor, t0, t1)
+        best := Never
+        said := Vec<I64>()
+        for way in asks[a].Ways {
+            seq := Vec<I64>()
+            for t in way: seq.Push(t)
+            if anchor: seq.Push(h.Tokens[j])
+            got := p.score(w, o, h, i, seq, anchor, t0, t1)
+            if got <= best: continue
+            best = got
+            said.Clear()
+            for t in way: said.Push(t)
+        }
+        if said.Len() == 0: continue
+        gain := best - base
+        over := gain + p.Margin + p.PerLetter * F64(word.Len()) - p.Slope * swap.Far
+        p.Trace.Push(first.Raw + ".." + last.Raw + " > " + word + " " + $gain + " far " + $swap.Far)
+        if over < 0.0: continue
+        keep := Vec<I64>()
+        for t in said: keep.Push(t)
+        trials.Push(trial(i, j, keep, gain, over))
+    }
+    taken := Array<I64>(n)            # 1 + the trial whose words stand here
+    for {
+        pick I64 = -1
+        for k in range trials.Len() {
+            free := true
+            for x in range trials[k].From, trials[k].To: free = free and taken[x] == 0
+            if free and (pick < 0 or trials[k].Rank > trials[pick].Rank): pick = k
+        }
+        if pick < 0: break
+        for x in range trials[pick].From, trials[pick].To: taken[x] = pick + 1
+    }
+    out := Vec<I64>()
+    for x in range n {
+        if taken[x] == 0 {
+            out.Push(h.Tokens[x])
+        } else if x == trials[taken[x] - 1].From {
+            for t in trials[taken[x] - 1].Tokens: out.Push(t)
+        }
+    }
+    return out
+}
+
+# one question for the model: may Word stand at Swap's heard words, spelled in one of Ways
+type ask struct(Swap hotword.Swap&, Word String&, Ways Vec<Vec<I64>>&) {
+    Swap
+    Word
+    Ways
+}
+
+MaxAsked I64 = 16          # places asked of the model in one clip, the nearest in sound first
+Spellings I64 = 3          # ways of spelling a word that are tried
+
+# the places worth asking about: nearest in sound first, and for one hot word at one place the two nearest runs
+fn (p Parakeet&) asks(words Vec<spoken>&, low Vec<String>&, hot Vec<String>&) Vec<ask> {
+    near := hotword.Propose(low, hot)
+    near.Sort(fn(a hotword.Swap, b hotword.Swap) Bool { return a.Far < b.Far })
+    out := Vec<ask>()
+    for swap in near {
+        if out.Len() >= MaxAsked: break
+        split := false
+        for k in range swap.From, swap.To - 1: split = split or words[k].To != words[k + 1].From
+        if split: continue                      # punctuation between them: not one word
+        seen I64 = 0
+        for a in out {
+            if a.Swap.Hot == swap.Hot and a.Swap.From < swap.To and swap.From < a.Swap.To: seen++
+        }
+        if seen >= 2: continue
+        word String = hot[swap.Hot]
+        if words[swap.From].Raw[0].IsUpper() and word[0].IsLower(): word = word[:1].ToUpper() + word[1:]
+        ways := hotword.Spell(word, p.ids, Spellings)
+        if ways.Len() > 0: out.Push(ask(hotword.Swap(swap.From, swap.To, swap.Hot, swap.Far), word, ways))
+    }
+    return out
 }
 
 fn argmax(a Array<F32>&, from I64, to I64) I64 {
@@ -684,12 +1003,16 @@ fn (p Parakeet&) Text(tokens Array<I64>&) String {
     return $s.Split("▁").Join(" ").Trim()
 }
 
-# the text said in x (16 kHz mono in -1 .. 1); "" for less than a frame pair of it
-fn (p mut Parakeet&) Transcribe(x Array<F32>&) String {
+# the text said in x (16 kHz mono in -1 .. 1); "" for less than a frame pair of it. `hot`: words to lean to
+fn (p mut Parakeet&) Transcribe(x Array<F32>&, hot Vec<String>& = Vec<String>()) String {
     mels, frames := p.Features(x)
     if frames < 2: return String("")
     enc, T := p.Encode(mels, frames)
-    return p.Text(p.decode(enc, T))
+    w := Work(p.Threads)
+    h := p.decode(w, enc, T)
+    p.Trace.Clear()
+    if hot.Len() == 0 or h.Tokens.Len() == 0: return p.Text(h.Tokens.ToArray())
+    return p.Text(p.lean(w, h, hot).ToArray())
 }
 
 test Q "a product on INT8 is the plain arithmetic of its quantized rows, the biased form and the split over tasks too" {

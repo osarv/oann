@@ -1,0 +1,161 @@
+# speech/hotword - rare words a transducer should lean to (names from the conversation on screen, words the user
+# taught): which of them may stand where the model wrote something that sounds alike, and how each is spelled in the
+# model's pieces. Only proposes; the model's own score on the sound decides (parakeet.Parakeet.Transcribe). Text only:
+# no files, no network.
+
+# the sound key of a word: lower case, letters that sound alike made one, a vowel run made one "a", doubles dropped
+# (bytes above ASCII count as vowels: ö, é). "Cadge Platz" and "Kajplats" come out near each other.
+fn Key(word String&) String {
+    out := StringBuilder()
+    last := Char(0)
+    n := word.Len()
+    i I64 = 0
+    for i < n {
+        c := word[i].ToLower()
+        next := word[i + 1].ToLower() if i + 1 < n else Char(0)
+        i++
+        if c >= Char(128) or c in "aeiouy" or (c == 'w' and next not in "aeiouy") {
+            c = 'a'
+        } else if not c.IsLower() and not c.IsDigit() {
+            continue
+        } else if c == 'p' and next == 'h' {
+            c = 'f'
+            i++
+        } else if c == 'c' {
+            c = 's' if next in "eiy" else 'k'
+        } else if c == 'q' or (c == 'g' and next not in "eiy") {
+            c = 'k'
+        } else if c == 'g' or c == 'd' and next == 'g' {
+            c = 'j'
+        } else if c == 'z' {
+            c = 's'
+        } else if c == 'w' or c == 'f' {
+            c = 'v'
+        } else if c == 'x' {
+            c = 'k'
+        } else if c == 'd' {
+            c = 't'
+        } else if c == 'b' {
+            c = 'p'
+        } else if c == 'h' and i > 1 {
+            continue
+        }
+        if c != last: out.PushChar(c)
+        last = c
+    }
+    return out.ToString()
+}
+
+# the edits from a to b over the longer's length: 0 the same, 1 nothing alike
+fn Distance(a String&, b String&) F64 {
+    n := a.Len()
+    m := b.Len()
+    if n == 0 or m == 0: return 0.0 if n == m else 1.0
+    row := Array<I64>(m + 1)
+    for j in range m + 1: row[j] = j
+    for i in range 1, n + 1 {
+        before := row[0]
+        row[0] = i
+        for j in range 1, m + 1 {
+            d := before + (0 if a[i - 1] == b[j - 1] else 1)
+            before = row[j]
+            row[j] = d.Min(row[j] + 1).Min(row[j - 1] + 1)
+        }
+    }
+    return F64(row[m]) / F64(n.Max(m))
+}
+
+# the ways to spell " word" in pieces (a piece's place in `pieces` is its token; "▁" marks a word's start), the
+# fewest pieces first, at most `most`; none when the pieces cannot spell it
+fn Spell(word String&, pieces Map<String, I64>&, most I64 = 4) Vec<Vec<I64>> {
+    s := "▁" + word
+    n := s.Len()
+    # ways[i]: spellings of s[i:], the shortest few
+    ways := Vec<Vec<Vec<I64>>>()
+    for _ in range n + 1: ways.Push(Vec<Vec<I64>>())
+    ways.RefMut(n).Push(Vec<I64>())
+    for k in range n {
+        i := n - 1 - k
+        for j in range i + 1, (i + 16).Min(n) + 1 {
+            t := try pieces.Get(String(s[i:j])) catch { continue }
+            for r in range ways[j].Len() {
+                way := Vec<I64>()
+                way.Push(t)
+                for x in ways[j][r]: way.Push(x)
+                keep(ways.RefMut(i), way, most)
+            }
+        }
+    }
+    return ways[0]
+}
+
+# way into list, kept shortest first and at most `most` long
+fn keep(list mut Vec<Vec<I64>>&, way Vec<I64>&, most I64) {
+    list.Push(way)
+    i := list.Len() - 1
+    for i > 0 and list[i - 1].Len() > list[i].Len() {
+        a := list[i - 1]
+        b := list[i]
+        list[i - 1] = b
+        list[i] = a
+        i--
+    }
+    if list.Len() > most: try list.Pop() catch {}
+}
+
+# a place a hot word may stand: it for the heard words from..to (to not in), this far from them in sound
+type Swap struct(From I64, To I64, Hot I64, Far F64) {
+    From
+    To
+    Hot
+    Far
+}
+
+Reach F64 = 0.6         # further apart than this in sound keys: not worth asking the model
+
+# where each of `hot` may stand in `heard` (lower-case words without punctuation): every run of one to three words
+# whose sound key is near the hot word's, and that is not already it
+fn Propose(heard Vec<String>&, hot Vec<String>&) Vec<Swap> {
+    out := Vec<Swap>()
+    keys := Vec<String>()
+    for h in hot: keys.Push(Key(h))
+    for from in range heard.Len() {
+        joined String = ""
+        for to in range from + 1, (from + 3).Min(heard.Len()) + 1 {
+            joined = joined + heard[to - 1]
+            k := Key(joined)
+            for i in range hot.Len() {
+                if joined == String(hot[i].ToLower()): continue
+                if k.Len() * 2 < keys[i].Len() - 1 or k.Len() > 2 * keys[i].Len() + 1: continue
+                d := Distance(k, keys[i])
+                if d <= Reach: out.Push(Swap(from, to, i, d))
+            }
+        }
+    }
+    return out
+}
+
+test Key "words that sound alike have keys alike, others not" {
+    assert Key("Kajplats") == Key("Kajplatz") and Key("") == ""
+    assert Distance(Key("Nimbrawl"), Key("Nimbrol")) == 0.0
+    assert Distance(Key("Cadgeplatz"), Key("Kajplats")) < 0.4
+    assert Distance(Key("Zentric"), Key("Zyntriq")) == 0.0
+    assert Distance(Key("yesterday"), Key("Siobhan")) >= Reach
+}
+
+test Spell "the fewest pieces first; what the pieces cannot spell has none" {
+    p := Map<String, I64>()
+    for i, s in Array<String>["▁", "▁El", "dprov", "d", "prov", "E", "l"]: p.Put(s, i)
+    w := Spell("Eldprov", p)
+    assert w.Len() >= 2 and w[0].Len() == 2 and w[0][0] == 1 and w[0][1] == 2
+    assert Spell("Zq", p).Len() == 0
+}
+
+test Propose "a near run of words is proposed, the hot word itself is not" {
+    heard := Vec<String>["ask", "cadge", "blitz", "now"]
+    s := Propose(heard, Vec<String>["Kajplats"])
+    found := false
+    for x in s: found = found or (x.From == 1 and x.To == 3)
+    assert found
+    assert Propose(Vec<String>["kajplats"], Vec<String>["Kajplats"]).Len() == 0
+}
