@@ -28,6 +28,9 @@ A reversed decision stays; add a new entry that says it supersedes the old one. 
 - Reason: not the first step, but it must never be ruled out.
 - Decided by: Oscar ("dont depend it never being the case").
 
+## 2026-12-30: hot words are checked against the sound, not boosted while decoding
+- Decision (Claude): rescore written words against hot words with the transducer's likelihood; Oscar asked for rare words from context and no invented text.
+
 ## 2026-12-28: Parakeet v3 for dictation
 - Decision: port NVIDIA's Parakeet TDT 0.6b v3 (CC-BY-4.0, int8 export) to olang; no cloud service.
 - Reason: whisper-base misses simple sentences (Oscar, 28 Dec); Parakeet is far better at the same kind of cost.
