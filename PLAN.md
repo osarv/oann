@@ -6,7 +6,7 @@ Source: the "Next" section of `PROGRESS.md` and the packages of `docs/redesign.m
 > Research programme dropped 2026-12-21 (Oscar): no more research on language models or settling networks. oann stays as a library and framework; the settling and language-model parts are kept as code and history, not as a research line. The items below are library work only.
 
 ## In progress
-- Nothing recorded in the repository as in progress.
+- Kokoro as the Odysx voice (2027-01-02): time it on the phone, make it fast enough (likely INT8 decoder), then put it in the app (keep the model loaded, no pauses between sentences).
 
 ## Next
 1. The nudged pair's certificate per batch (a budget per row, or a tighter hidden-to-readout block) (`PROGRESS.md`, Next).
