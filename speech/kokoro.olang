@@ -22,6 +22,7 @@
 
 import "std/json"
 import "std/os"
+import "std/time"
 import "std/utf8"
 import "../io/onnx"
 import "../kernels/gemm"
@@ -33,6 +34,7 @@ import "mel"
 type KokoroError error {
     Malformed(what String)
     TooLong                     # more phonemes than the voice has a style for
+    BadInput(what String)       # an id outside the vocabulary, or a speed that is not above 0
 }
 
 Rate I64 = 24000
@@ -73,7 +75,6 @@ fn (w weights&) up(u mut convnet.Up&, node String&) ? KokoroError {
     m := u.K / u.S
     for ph in range u.S {
         c := u.Phases[ph]
-        c.Pad = 0
         for o in range u.Out: c.Bias[o] = bias[o]
         for o in range u.Out {
             for i in range u.In {
@@ -569,8 +570,17 @@ fn (w weights&) res(r mut Res&, which String&) ? KokoroError {
         try w.fc(r.N2[m], t + ".adain2." + $m + ".fc")
         r.A1[m] = try w.floats(t + ".alpha1." + $m, r.Ch)
         r.A2[m] = try w.floats(t + ".alpha2." + $m, r.Ch)
+        try divisible(r.A1[m], t)
+        try divisible(r.A2[m], t)
         try w.conv(r.C1[m], at + "/convs1." + $m + "/Conv")
         try w.conv(r.C2[m], at + "/convs2." + $m + "/Conv")
+    }
+}
+
+# Snake divides by a
+fn divisible(a Array<F32>&, of String&) ? KokoroError {
+    for v in a {
+        if v == 0.0: error KokoroError.Malformed("a Snake alpha of 0 in " + of)
     }
 }
 
@@ -635,8 +645,7 @@ fn (w weights&) decoder(d mut Decoder&) ? KokoroError {
     for i in range 4: try w.block(d.Blocks[i], at + "decode." + $i + "/", t + "decode." + $i)
     g := at + "generator/"
     d.Harmonics ~ try w.floats(try w.input(g + "m_source/l_linear/MatMul", 1), 9)
-    bias := try w.input(g + "m_source/l_linear/Add", 0)
-    d.HarmonicsBias ~ try w.constant(bias)
+    d.HarmonicsBias ~ try w.floats(try w.input(g + "m_source/l_linear/Add", 0), 1)
     d.Source0.Pad = 3
     d.Source1.Pad = 0
     try w.conv(d.Source0, g + "noise_convs.0/Conv")
@@ -652,11 +661,6 @@ fn (w weights&) decoder(d mut Decoder&) ? KokoroError {
     try w.conv(d.Post, g + "conv_post/Conv")
     d.Basis ~ try w.floats("decoder.decoder.generator.stft.istft.stft.inverse_basis", d.Basis.Len())
     d.WindowSum ~ try w.floats("decoder.decoder.generator.stft.istft.stft.window_sum", Frame)
-}
-
-# a one-number constant: an initializer, or a Constant node's value left in the graph
-fn (w weights&) constant(name String&) Array<F32> ? KokoroError {
-    return try w.floats(name, 1)
 }
 
 # the sine source: a sample's sum of nine harmonics of the pitch, silent where there is none; f0 has one value every
@@ -713,7 +717,7 @@ fn spectrum(x Array<F32>&) Array<F32> {
                 im -= piece[i] * sin[(k * i) % Frame]
             }
             out[t * Har + k] = (re * re + im * im).Sqrt()
-            angle := (im / re).Atan()
+            angle F32 = 0.0 if re == 0.0 and im == 0.0 else (im / re).Atan()          # an empty bin has no phase
             if re < 0.0: angle += F32(3.1415927410125732) if im >= 0.0 else F32(-3.1415927410125732)
             out[t * Har + half + 1 + k] = angle
         }
@@ -721,6 +725,7 @@ fn spectrum(x Array<F32>&) Array<F32> {
     return out
 }
 
+# (As the export does it: the window's sum divides the first 20 samples only.)
 # the inverse transform of [frames x 22] magnitudes (the logarithm's) and phases (the sine's): samples
 fn (d Decoder&) invert(x Array<F32>&, frames I64) Array<F32> {
     half := Frame / 2
@@ -856,7 +861,7 @@ type Voice struct(Styles Array<F32>&) {
 fn Voice.Load(path String&) Voice ? KokoroError, os.Error {
     bytes :~ try os.ReadFile(path)
     n := bytes.Len() / 4
-    if n == 0 or n % (2 * Style) != 0: error KokoroError.Malformed(path + " is not a voice")
+    if n == 0 or bytes.Len() % (8 * Style) != 0: error KokoroError.Malformed(path + " is not a voice")
     a := Array<F32>(n)
     for i in range n {
         at := 4 * i
@@ -869,6 +874,10 @@ fn Voice.Load(path String&) Voice ? KokoroError, os.Error {
 fn (m mut Model&) Speak(ids Array<I64>&, voice Voice&, speed F32) Array<F32> ? KokoroError {
     n := ids.Len()
     row := n - 2
+    if not (speed > 0.0 and speed < 100.0): error KokoroError.BadInput("speed " + $speed)
+    for id in ids {
+        if id < 0 or id >= Vocab: error KokoroError.BadInput("id " + $id)
+    }
     if n > Positions or row < 0 or (row + 1) * 2 * Style > voice.Styles.Len(): error KokoroError.TooLong
     sound := Array<F32>[voice.Styles[row * 2 * Style + i] for i in range Style]
     prosody := Array<F32>[voice.Styles[row * 2 * Style + Style + i] for i in range Style]
@@ -964,4 +973,33 @@ fn spectralGap(a Array<F32>&, b Array<F32>&) F64 {
         }
     }
     return sum / F64(count.Max(1))
+}
+
+test spectrum "silence has no phase and no NaN" {
+    for v in spectrum(Array<F32>(100)): assert v == 0.0, $v
+}
+
+test Voice "a file that is not whole rows of 256 numbers is refused" {
+    path := "/tmp/oann-kokoro-voice-" + $time.Now()
+    os.WriteFile(path, String(Array<U8>(2049)))!
+    refused := false
+    try Voice.Load(path) catch { refused = true }
+    os.Remove(path)!
+    assert refused
+}
+
+test Model "an id outside the vocabulary or a speed that is not above 0 is an error, not a crash" {
+    m := Model()
+    v := Voice(Array<F32>(8 * Style))
+    refused I64 = 0
+    try m.Speak(Array<I64>[0, 178, 0], v, 1.0) catch KokoroError.BadInput { refused += 1 }
+    try m.Speak(Array<I64>[0, -1, 0], v, 1.0) catch KokoroError.BadInput { refused += 1 }
+    try m.Speak(Array<I64>[0, 1, 0], v, 0.0) catch KokoroError.BadInput { refused += 1 }
+    assert refused == 3, $refused
+}
+
+test divisible "a model whose Snake would divide by 0 is refused" {
+    refused := false
+    try divisible(Array<F32>[1.0, 0.0], "test") catch { refused = true }
+    assert refused
 }
