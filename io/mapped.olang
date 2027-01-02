@@ -49,7 +49,10 @@ if TargetOs == "linux" {
         at := memset(buf, 0, 0)
         start := (Page - I64(at % U64(Page))) % Page
         over := at + U64(start)
-        if size > 0 and mmap(over, U64(size), ReadWrite, Private, f.Fd(), 0) == Failed: error os.Error.Failed($path)
+        if size > 0 and mmap(over, U64(size), ReadWrite, Private, f.Fd(), 0) == Failed {
+            restore(over, size)                                # a failed fixed mapping may have left a hole there
+            return try Bytes.Read(path)                        # a copy in memory: more of it, and no harm
+        }
         if size > 0: madvise(over, U64(size), WillNeed)        # read ahead in order: touched page by page it would be slower
         return Bytes(buf, start, size, over if size > 0 else 0)
     }
@@ -57,14 +60,17 @@ if TargetOs == "linux" {
     # plain zeroed memory again where the file was
     fn restore(over U64, n I64) { mmap(over, U64(n), ReadWrite, Anonymous, -1, 0) }
 } else {
-    fn Bytes.Open(path String&) Bytes ? os.Error {
-        data := try os.ReadFile(path)
-        all mut Array<I8>& = Array<I8>(data.Len())
-        for i in range data.Len(): all[i] = I8(data[i])
-        return Bytes(all, 0, data.Len(), 0)
-    }
+    fn Bytes.Open(path String&) Bytes ? os.Error { return try Bytes.Read(path) }
 
     fn restore(over U64, n I64) {}
+}
+
+# the file read into memory: what Open does where it cannot map
+fn Bytes.Read(path String&) Bytes ? os.Error {
+    data := try os.ReadFile(path)
+    all mut Array<I8>& = Array<I8>(data.Len())
+    for i in range data.Len(): all[i] = I8(data[i])
+    return Bytes(all, 0, data.Len(), 0)
 }
 
 # the file's bytes from .. from + n
@@ -92,6 +98,15 @@ test "a file's bytes, mapped: read back, a write kept from the file, and the mem
     os.ReleaseMemory()
     again := Array<I8>(500000)
     for x in again: assert x == 0
+    try os.Remove(path) catch {}
+}
+
+test "a file read instead of mapped holds the same bytes" {
+    path := "/tmp/oann-mapped-read"
+    data := Array<U8>[U8(i % 251) for i in range 1000]
+    try os.WriteFile(path, data) catch { assert false }
+    m := try Bytes.Read(path) catch { unreachable }
+    assert m.Len == 1000 and U8(m.At(999, 1)[0]) == data[999]
     try os.Remove(path) catch {}
 }
 
