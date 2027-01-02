@@ -10,6 +10,7 @@ come from those files (the local git history starts later).
 - Checked against onnxruntime 1.29 on af_heart: same length, every stage up to the sine source's spectrum equal to 1e-4 or better, log-spectrum gap of the waveform 0.09 (the reference with itself at another optimisation level: 0.03); the rest is the phases of empty frequency bins, which are rounding noise in both. Whisper hears the same words from both.
 - A 4.25 s sentence took 1.7 s on 4 x86 cores (onnxruntime: about 1 s); about 56 GFLOP a second of speech, 14 times Piper's medium voice. Phone not timed.
 - Blind promises in `speech/spec/kokoro`: the real-model test found a crash on a bad tokenizer id, fixed. Eldprov (votum f77b060b): 0 DISPROVED, 0 of 50 PROVED (gemm's tasks and system call are not read yet).
+- `kokorotry` also tries speeds: 0, below 0, 100 and above, and not a number are errors, 99 is not. All of it holds on the real model.
 
 ## 2026-12-30: speech fixes for Odysx's own voice
 
