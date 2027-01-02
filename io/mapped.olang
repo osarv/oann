@@ -16,46 +16,55 @@
 import "std/os"
 import "checkpoint"
 
-extern {
-    fn memset(p mut Array<I8>&, byte I32, n U64) U64        # n 0: only the array's address
-    fn mmap(at U64, n U64, prot I32, flags I32, fd I32, off I64) U64
-    fn madvise(at U64, n U64, advice I32) I32
-}
-
-Page I64 = 65536            # a multiple of every page size Linux uses (4, 16 and 64 KiB)
-ReadWrite I32 = 3           # PROT_READ | PROT_WRITE
-Private I32 = 0x12          # MAP_PRIVATE | MAP_FIXED
-Anonymous I32 = 0x32        # MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
-Failed U64 = 0xFFFFFFFFFFFFFFFF
-WillNeed I32 = 3            # MADV_WILLNEED
-
 type Bytes unique struct(buf mut Array<I8>&, Start I64, Len I64, over U64) {
     buf
     Start
     Len
     over
 } destruct {
-    if over > 0: mmap(over, U64(Len), ReadWrite, Anonymous, -1, 0)
+    if over > 0: restore(over, Len)
 }
 
-# the whole file at path
-fn Bytes.Open(path String&) Bytes ? os.Error {
-    if TargetOs != "linux" {
+# (the C calls are declared for Linux alone: Windows' C library has none of them to link)
+if TargetOs == "linux" {
+    extern {
+        fn memset(p mut Array<I8>&, byte I32, n U64) U64        # n 0: only the array's address
+        fn mmap(at U64, n U64, prot I32, flags I32, fd I32, off I64) U64
+        fn madvise(at U64, n U64, advice I32) I32
+    }
+
+    Page I64 = 65536            # a multiple of every page size Linux uses (4, 16 and 64 KiB)
+    ReadWrite I32 = 3           # PROT_READ | PROT_WRITE
+    Private I32 = 0x12          # MAP_PRIVATE | MAP_FIXED
+    Anonymous I32 = 0x32        # MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+    Failed U64 = 0xFFFFFFFFFFFFFFFF
+    WillNeed I32 = 3            # MADV_WILLNEED
+
+    # the whole file at path
+    fn Bytes.Open(path String&) Bytes ? os.Error {
+        f := try os.File.Open(path)
+        size := checkpoint.Seek(f.Fd(), 0, 2)
+        if size < 0: error os.Error.Failed($path)
+        buf mut Array<I8>& = Array<I8>(size + 2 * Page)        # (new arrays are untouched zero pages: nothing is held)
+        at := memset(buf, 0, 0)
+        start := (Page - I64(at % U64(Page))) % Page
+        over := at + U64(start)
+        if size > 0 and mmap(over, U64(size), ReadWrite, Private, f.Fd(), 0) == Failed: error os.Error.Failed($path)
+        if size > 0: madvise(over, U64(size), WillNeed)        # read ahead in order: touched page by page it would be slower
+        return Bytes(buf, start, size, over if size > 0 else 0)
+    }
+
+    # plain zeroed memory again where the file was
+    fn restore(over U64, n I64) { mmap(over, U64(n), ReadWrite, Anonymous, -1, 0) }
+} else {
+    fn Bytes.Open(path String&) Bytes ? os.Error {
         data := try os.ReadFile(path)
         all mut Array<I8>& = Array<I8>(data.Len())
         for i in range data.Len(): all[i] = I8(data[i])
         return Bytes(all, 0, data.Len(), 0)
     }
-    f := try os.File.Open(path)
-    size := checkpoint.Seek(f.Fd(), 0, 2)
-    if size < 0: error os.Error.Failed($path)
-    buf mut Array<I8>& = Array<I8>(size + 2 * Page)        # (new arrays are untouched zero pages: nothing is held)
-    at := memset(buf, 0, 0)
-    start := (Page - I64(at % U64(Page))) % Page
-    over := at + U64(start)
-    if size > 0 and mmap(over, U64(size), ReadWrite, Private, f.Fd(), 0) == Failed: error os.Error.Failed($path)
-    if size > 0: madvise(over, U64(size), WillNeed)        # read ahead in order: touched page by page it would be slower
-    return Bytes(buf, start, size, over if size > 0 else 0)
+
+    fn restore(over U64, n I64) {}
 }
 
 # the file's bytes from .. from + n
