@@ -5,6 +5,9 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2027-01-02: Parakeet's weights are mapped, not copied
+- Parakeet's INT8 weights are the converted file's own pages now (`io/mapped`), not a copy in memory: the phone closed the app and its keyboard "for memory". Measured on x86-64 with the released model: private memory with the model loaded and two transcriptions 805 MB before, 172 MB after (610 MB is file-backed and can be dropped); same words, same time (257 and 271 ms).
+
 ## 2027-01-02: Kokoro-82M text to speech
 - `speech/kokoro`: the port of Kokoro-82M (Oscar, 1 Jan 2027: the voice he picked for the Odysx assistant), reading the published ONNX export; `speech/convnet` holds the convolutions it shares with `speech/vits` (VITS output byte-identical before and after); `io/onnx` keeps node names.
 - Checked against onnxruntime 1.29 on af_heart: same length, every stage up to the sine source's spectrum equal to 1e-4 or better, log-spectrum gap of the waveform 0.09 (the reference with itself at another optimisation level: 0.03); the rest is the phases of empty frequency bins, which are rounding noise in both. Whisper hears the same words from both.
