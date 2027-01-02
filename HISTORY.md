@@ -5,6 +5,12 @@ Add an entry in the same commit as any decision or notable change. Per-package a
 `PROGRESS.md` and `docs/redesign.md`; the design before the redesign is `docs/design-history.md`. Dates before 2026-11-23
 come from those files (the local git history starts later).
 
+## 2027-01-02: Kokoro-82M text to speech
+- `speech/kokoro`: the port of Kokoro-82M (Oscar, 1 Jan 2027: the voice he picked for the Odysx assistant), reading the published ONNX export; `speech/convnet` holds the convolutions it shares with `speech/vits` (VITS output byte-identical before and after); `io/onnx` keeps node names.
+- Checked against onnxruntime 1.29 on af_heart: same length, every stage up to the sine source's spectrum equal to 1e-4 or better, log-spectrum gap of the waveform 0.09 (the reference with itself at another optimisation level: 0.03); the rest is the phases of empty frequency bins, which are rounding noise in both. Whisper hears the same words from both.
+- A 4.25 s sentence took 1.7 s on 4 x86 cores (onnxruntime: about 1 s); about 56 GFLOP a second of speech, 14 times Piper's medium voice. Phone not timed.
+- Blind promises in `speech/spec/kokoro`: the real-model test found a crash on a bad tokenizer id, fixed. Eldprov (votum f77b060b): 0 DISPROVED, 0 of 50 PROVED (gemm's tasks and system call are not read yet).
+
 ## 2026-12-30: speech fixes for Odysx's own voice
 
 - 2026-12-30: speech: numbers with several points (0.1.4110, dates, addresses) no longer index outside the digit table; a Piper voice no longer refuses a sentence over a dash, ellipsis or curly quote; gemm counts cores on Android (sysconf 97). Found by the review of Odysx's own voice on the phone.

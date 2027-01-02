@@ -33,6 +33,7 @@ import "../kernels/elem"
 import "../kernels/gemm"
 import "../kernels/mat"
 import "../tensor"
+import "convnet"
 import "mel"
 
 
@@ -338,61 +339,38 @@ type Norm struct(n I64) {
 
 # a convolution over time of In channels to Out, K taps Dil apart, Pad rows of zeros before: W [Out x In K] (input
 # channel c's tap k at c K + k, PyTorch's layout), a bias (zero where none). K 1: a linear map of each row
-type Conv struct(In I64, Out I64, K I64 = 1, Dil I64 = 1) {
-    In
-    Out
-    K
-    Dil
-    Pad I64 = (K - 1) * Dil / 2
-    W mut Array<F32>& = Array<F32>(Out * In * K)
-    Bias mut Array<F32>& = Array<F32>(Out)
-}
-
-# a transposed convolution of stride S: K taps, (K - S) / 2 of padding, as S convolutions of K / S taps - phase r's
-# output q (the stretched signal's row q S + r - P) reading input rows q, q - 1, ..
-type Up struct(In I64, Out I64, K I64, S I64) {
-    In
-    Out
-    K
-    S
-    P I64 = (K - S) / 2
-    made := Vec<Conv>()
-    for _ in range S: made.Push(Conv(In, Out, K / S, -1))
-    Phases mut Array<Conv>& = made.ToArray()
-}
-
 # a depth-separable stack: depthwise convolutions of DdsKernel taps (dilation DdsKernel^i), LayerNorm, GELU, a 1x1
 # convolution, LayerNorm, GELU, added to its input
 type Dds struct(c Config&) {
-    sep := Vec<Conv>()
-    point := Vec<Conv>()
+    sep := Vec<convnet.Conv>()
+    point := Vec<convnet.Conv>()
     n1 := Vec<Norm>()
     n2 := Vec<Norm>()
     dil I64 = 1
     for _ in range c.DdsLayers {
-        sep.Push(Conv(1, c.Hidden, c.DdsKernel, dil))
-        point.Push(Conv(c.Hidden, c.Hidden))
+        sep.Push(convnet.Conv(1, c.Hidden, c.DdsKernel, dil))
+        point.Push(convnet.Conv(c.Hidden, c.Hidden))
         n1.Push(Norm(c.Hidden))
         n2.Push(Norm(c.Hidden))
         dil *= c.DdsKernel
     }
-    Sep mut Array<Conv>& = sep.ToArray()            # depthwise: W [Hidden x K]
-    Point mut Array<Conv>& = point.ToArray()
+    Sep mut Array<convnet.Conv>& = sep.ToArray()            # depthwise: W [Hidden x K]
+    Point mut Array<convnet.Conv>& = point.ToArray()
     N1 mut Array<Norm>& = n1.ToArray()
     N2 mut Array<Norm>& = n2.ToArray()
 }
 
 # a spline flow of the duration predictor: channel 0 through Pre, the stack and Proj into the bins of channel 1's spline
 type SplineFlow struct(c Config&) {
-    Pre Conv = Conv(1, c.Hidden)
+    Pre convnet.Conv = convnet.Conv(1, c.Hidden)
     Stack Dds = Dds(c)
-    Proj Conv = Conv(c.Hidden, 3 * c.Bins - 1)
+    Proj convnet.Conv = convnet.Conv(c.Hidden, 3 * c.Bins - 1)
 }
 
 type Sdp struct(c Config&) {
-    Pre Conv = Conv(c.Hidden, c.Hidden)
+    Pre convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
     Stack Dds = Dds(c)
-    Proj Conv = Conv(c.Hidden, c.Hidden)
+    Proj convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
     Translate mut Array<F32>& = Array<F32>(2)
     Scale mut Array<F32>& = Array<F32>(2)        # exp(-log_scale)
     made := Vec<SplineFlow>()
@@ -401,42 +379,42 @@ type Sdp struct(c Config&) {
 }
 
 type Layer struct(c Config&) {
-    Q Conv = Conv(c.Hidden, c.Hidden)
-    K Conv = Conv(c.Hidden, c.Hidden)
-    V Conv = Conv(c.Hidden, c.Hidden)
-    O Conv = Conv(c.Hidden, c.Hidden)
+    Q convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
+    K convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
+    V convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
+    O convnet.Conv = convnet.Conv(c.Hidden, c.Hidden)
     RelK mut Array<F32>& = Array<F32>((2 * c.Window + 1) * (c.Hidden / c.Heads))
     RelV mut Array<F32>& = Array<F32>((2 * c.Window + 1) * (c.Hidden / c.Heads))
     Ln1 Norm = Norm(c.Hidden)
-    F1 Conv = Conv(c.Hidden, c.Ffn, c.FfnKernel)
-    F2 Conv = Conv(c.Ffn, c.Hidden, c.FfnKernel)
+    F1 convnet.Conv = convnet.Conv(c.Hidden, c.Ffn, c.FfnKernel)
+    F2 convnet.Conv = convnet.Conv(c.Ffn, c.Hidden, c.FfnKernel)
     Ln2 Norm = Norm(c.Hidden)
 }
 
 # a coupling: the first half of the channels through Pre, WaveNet layers and Post, subtracted from the second half
 type Coupling struct(c Config&) {
-    Pre Conv = Conv(c.Flow / 2, c.Hidden)
-    ins := Vec<Conv>()
-    skips := Vec<Conv>()
+    Pre convnet.Conv = convnet.Conv(c.Flow / 2, c.Hidden)
+    ins := Vec<convnet.Conv>()
+    skips := Vec<convnet.Conv>()
     for i in range c.WaveLayers {
-        ins.Push(Conv(c.Hidden, 2 * c.Hidden, c.WaveKernel))
-        skips.Push(Conv(c.Hidden, 2 * c.Hidden if i + 1 < c.WaveLayers else c.Hidden))
+        ins.Push(convnet.Conv(c.Hidden, 2 * c.Hidden, c.WaveKernel))
+        skips.Push(convnet.Conv(c.Hidden, 2 * c.Hidden if i + 1 < c.WaveLayers else c.Hidden))
     }
-    In mut Array<Conv>& = ins.ToArray()
-    Skip mut Array<Conv>& = skips.ToArray()
-    Post Conv = Conv(c.Hidden, c.Flow / 2)
+    In mut Array<convnet.Conv>& = ins.ToArray()
+    Skip mut Array<convnet.Conv>& = skips.ToArray()
+    Post convnet.Conv = convnet.Conv(c.Hidden, c.Flow / 2)
 }
 
 # a residual block of HiFi-GAN: a convolution of each dilation (and, paired, one of dilation 1 after it), its input added
 type Res struct(ch I64, k I64, dils Array<I64>&, paired Bool) {
-    a := Vec<Conv>()
-    b := Vec<Conv>()
+    a := Vec<convnet.Conv>()
+    b := Vec<convnet.Conv>()
     for d in dils {
-        a.Push(Conv(ch, ch, k, d))
-        if paired: b.Push(Conv(ch, ch, k))
+        a.Push(convnet.Conv(ch, ch, k, d))
+        if paired: b.Push(convnet.Conv(ch, ch, k))
     }
-    C1 mut Array<Conv>& = a.ToArray()
-    C2 mut Array<Conv>& = b.ToArray()
+    C1 mut Array<convnet.Conv>& = a.ToArray()
+    C2 mut Array<convnet.Conv>& = b.ToArray()
 }
 
 type Model struct(C Config) {
@@ -445,23 +423,23 @@ type Model struct(C Config) {
     layers := Vec<Layer>()
     for _ in range C.Layers: layers.Push(Layer(C))
     Enc mut Array<Layer>& = layers.ToArray()
-    Project Conv = Conv(C.Hidden, 2 * C.Flow)
+    Project convnet.Conv = convnet.Conv(C.Hidden, 2 * C.Flow)
     Dp Sdp = Sdp(C)
     couplings := Vec<Coupling>()
     for _ in range C.Flows: couplings.Push(Coupling(C))
     Couplings mut Array<Coupling>& = couplings.ToArray()
-    DecPre Conv = Conv(C.Flow, C.Initial, 7)
-    ups := Vec<Up>()
+    DecPre convnet.Conv = convnet.Conv(C.Flow, C.Initial, 7)
+    ups := Vec<convnet.Up>()
     res := Vec<Res>()
     ch I64 = C.Initial
     for i, r in C.Rates {
-        ups.Push(Up(ch, ch / 2, C.UpKernels[i], r))
+        ups.Push(convnet.Up(ch, ch / 2, C.UpKernels[i], r))
         ch /= 2
         for j, k in C.ResKernels: res.Push(Res(ch, k, C.ResDilations[j], C.Paired))
     }
-    Ups mut Array<Up>& = ups.ToArray()
+    Ups mut Array<convnet.Up>& = ups.ToArray()
     Blocks mut Array<Res>& = res.ToArray()                  # stage i's at i ResKernels.Len() ..
-    DecPost Conv = Conv(ch, 1, 7)
+    DecPost convnet.Conv = convnet.Conv(ch, 1, 7)
     Threads I64 = gemm.Cores()
 }
 
@@ -471,7 +449,7 @@ type reader struct(w Weights&) {
     w
 }
 
-fn (r reader&) conv(c mut Conv&, name String&) ? ModelError {
+fn (r reader&) conv(c mut convnet.Conv&, name String&) ? ModelError {
     try r.w.into(c.W, 0, name + ".weight", c.W.Len())
     if r.w.t.Has(name + ".bias"): try r.w.into(c.Bias, 0, name + ".bias", c.Out)
 }
@@ -491,13 +469,12 @@ fn (r reader&) dds(d mut Dds&, p String&) ? ModelError {
 }
 
 # a transposed convolution's weights ([In x Out x K]) and bias into its phases: phase r's tap m is tap r + S m
-fn (r reader&) up(u mut Up&, name String&) ? ModelError {
+fn (r reader&) up(u mut convnet.Up&, name String&) ? ModelError {
     w := Array<F32>(u.In * u.Out * u.K)
     try r.w.into(w, 0, name + ".weight", w.Len())
     m := u.K / u.S
     for ph in range u.S {
         c := u.Phases[ph]
-        c.Pad = 0
         try r.w.into(c.Bias, 0, name + ".bias", u.Out)
         for o in range u.Out {
             for i in range u.In {
@@ -647,87 +624,11 @@ fn (s Symbols&) Encode(ipa String&) Array<I32> ? ModelError {
 
 # ---- the arithmetic ----
 
-Run I64 = 256              # rows of patches a task gathers at a time, at least (fewer where there are fewer per task)
 
 # a synthesis's products: a gemm workspace for each task and room for Run rows of the deepest patches, and one of all
 # the threads (attention's products)
-type Arith struct(threads I64, depth I64) {
-    Threads I64 = threads.Max(1)
-    made := Vec<gemm.Workspace<F32>>()
-    for _ in range Threads: made.Push(gemm.Workspace<F32>(1, 4096))
-    ws mut Array<gemm.Workspace<F32>>& = made.ToArray()
-    Wide mut gemm.Workspace<F32>& = gemm.Workspace<F32>(Threads, 4096)
-    room I64 = Run * depth
-    col mut Array<F32>& = Array<F32>(Threads * room)
-}
-
-# rows of c's patches gathered at a time over n rows: as many as fit the room, no more than a task's share
-fn (a Arith&) runOf(c Conv&, n I64) I64 { return (a.room / (c.In * c.K)).Min((n + a.Threads - 1) / a.Threads).Max(1) }
-
-# f(task, r0, r1) over the n rows in runs of `run`, the runs dealt to the tasks in turn
-fn (a Arith&) runs(n I64, run I64, f fn&(task I64, r0 I64, r1 I64)) {
-    count := (n + run - 1) / run
-    t := a.Threads.Min(count).Max(1)
-    join {
-        for i in range t: spawn dealt(i, t, count, n, run, f)
-    }
-}
-
-fn dealt(task I64, t I64, count I64, n I64, run I64, f fn&(task I64, r0 I64, r1 I64)) {
-    for r in range task, count, t: f(task, r * run, (r * run + run).Min(n))
-}
-
-# dst = c over src: dst's row i is output q0 + i, reading src's rows q0 + i + k Dil - Pad (zeros outside src's rows),
-# each leaky-ReLU'd by slope first where act; add: the result added to what dst holds
-fn (a mut Arith&) Apply(dst mat.Mat<F32>&, src mat.Mat<F32>&, c Conv&, q0 I64 = 0, act Bool = false, slope F32 = 0.0, add Bool = false) {
-    a.runs(dst.Rows, a.runOf(c, dst.Rows), fn(task I64, r0 I64, r1 I64) { convRun(a.ws[task], a.col[task * a.room:(task + 1) * a.room], dst, src, c, q0, r0, r1, act, slope, add) })
-}
-
-fn convRun(ws mut gemm.Workspace<F32>&, col mut Array<F32>&, dst mat.Mat<F32>&, src mat.Mat<F32>&, c Conv&, q0 I64, r0 I64, r1 I64, act Bool, slope F32, add Bool) {
-    rows := r1 - r0
-    d := c.In * c.K
-    out := mat.Mat<F32>(dst.Data, dst.Off + r0 * dst.Ld, rows, c.Out, dst.Ld)
-    w := mat.Mat<F32>(c.W, 0, c.Out, d, d)
-    beta := F32(1.0) if add else F32(0.0)
-    if c.K == 1 and not act {
-        gemm.Gemm(ws, out, mat.Mat<F32>(src.Data, src.Off + (q0 + r0) * src.Ld, rows, c.In, src.Ld), false, w, true, beta = beta, epi = gemm.Epilogue.Bias(c.Bias))
-        return
-    }
-    for i in range rows: gather(col, i * d, src, q0 + r0 + i, c, act, slope)
-    gemm.Gemm(ws, out, mat.Mat<F32>(col, 0, rows, d, d), false, w, true, beta = beta, epi = gemm.Epilogue.Bias(c.Bias))
-}
-
-# the patch of output row q into col from at: input channel ch's tap k at ch K + k
-fn gather(col mut Array<F32>&, at I64, src mat.Mat<F32>&, q I64, c Conv&, act Bool, slope F32) {
-    for k in range c.K {
-        j := q + k * c.Dil - c.Pad
-        if j < 0 or j >= src.Rows {
-            for ch in range c.In: col[at + ch * c.K + k] = 0.0
-            continue
-        }
-        o := src.Off + j * src.Ld
-        for ch in range c.In {
-            v := src.Data[o + ch]
-            col[at + ch * c.K + k] = v * slope if act and v < 0.0 else v
-        }
-    }
-}
-
-# a transposed convolution of src's n rows (leaky-ReLU'd by slope first) into dst's n S rows, phase by phase
-fn (a mut Arith&) Up(dst mut Array<F32>&, src mat.Mat<F32>&, u Up&, slope F32) {
-    n := src.Rows
-    for r in range u.S {
-        q0 I64 = 0
-        for q0 * u.S + r - u.P < 0: q0 += 1
-        q1 := (n * u.S - 1 + u.P - r) / u.S + 1
-        if q1 <= q0: continue
-        out := mat.Mat<F32>(dst, (q0 * u.S + r - u.P) * u.Out, q1 - q0, u.Out, u.S * u.Out)
-        a.Apply(out, src, u.Phases[r], q0, true, slope)
-    }
-}
-
 # a depthwise convolution (c.W [Out x K]) of rows r0 .. r1 of x (n rows, width wide) into y
-fn depthwise(y mut Array<F32>&, x Array<F32>&, n I64, width I64, c Conv&, r0 I64, r1 I64) {
+fn depthwise(y mut Array<F32>&, x Array<F32>&, n I64, width I64, c convnet.Conv&, r0 I64, r1 I64) {
     for t in range r0, r1 {
         for ch in range width {
             s := c.Bias[ch]
@@ -771,7 +672,6 @@ fn (m Model&) rows(n I64, f fn&(r0 I64, r1 I64)) {
     }
 }
 
-fn plain(a mut Array<F32>&, rows I64, cols I64) mat.Mat<F32> { return mat.Mat<F32>(a, 0, rows, cols, cols) }
 
 # the deepest patch of the model's convolutions (In K)
 fn (m Model&) depth() I64 {
@@ -789,7 +689,7 @@ fn (m Model&) depth() I64 {
 # ---- the text encoder ----
 
 # the n ids' hidden states ([n x Hidden]) and the prior's statistics ([n x 2 Flow]: means, then log-variances)
-fn (m Model&) encode(a mut Arith&, ids Array<I32>&) Array<F32>, Array<F32> {
+fn (m Model&) encode(a mut convnet.Arith&, ids Array<I32>&) Array<F32>, Array<F32> {
     c := m.C
     n := ids.Len()
     h := c.Hidden
@@ -806,30 +706,30 @@ fn (m Model&) encode(a mut Arith&, ids Array<I32>&) Array<F32>, Array<F32> {
     y := Array<F32>(n * h)
     f := Array<F32>(n * c.Ffn)
     for l in m.Enc {
-        a.Apply(plain(q, n, h), plain(x, n, h), l.Q)
-        a.Apply(plain(k, n, h), plain(x, n, h), l.K)
-        a.Apply(plain(v, n, h), plain(x, n, h), l.V)
+        a.Apply(convnet.Plain(q, n, h), convnet.Plain(x, n, h), l.Q)
+        a.Apply(convnet.Plain(k, n, h), convnet.Plain(x, n, h), l.K)
+        a.Apply(convnet.Plain(v, n, h), convnet.Plain(x, n, h), l.V)
         hd := h / c.Heads
         qs := F32(1.0 / F64(hd).Sqrt())
         for i in range n * h: q[i] *= qs
         for hh in range c.Heads {
             o := hh * hd
-            gemm.Gemm(a.Wide, plain(sm, n, n), mat.Mat<F32>(q, o, n, hd, h), false, mat.Mat<F32>(k, o, n, hd, h), true)
+            gemm.Gemm(a.Wide, convnet.Plain(sm, n, n), mat.Mat<F32>(q, o, n, hd, h), false, mat.Mat<F32>(k, o, n, hd, h), true)
             m.rows(n, fn(r0 I64, r1 I64) { relativeKeys(sm, q, l.RelK, n, h, o, hd, c.Window, r0, r1) })
-            gemm.Gemm(a.Wide, mat.Mat<F32>(att, o, n, hd, h), plain(sm, n, n), false, mat.Mat<F32>(v, o, n, hd, h), false)
+            gemm.Gemm(a.Wide, mat.Mat<F32>(att, o, n, hd, h), convnet.Plain(sm, n, n), false, mat.Mat<F32>(v, o, n, hd, h), false)
             m.rows(n, fn(r0 I64, r1 I64) { relativeValues(att, sm, l.RelV, n, h, o, hd, c.Window, r0, r1) })
         }
-        a.Apply(plain(y, n, h), plain(att, n, h), l.O)
+        a.Apply(convnet.Plain(y, n, h), convnet.Plain(att, n, h), l.O)
         for i in range n * h: y[i] += x[i]
         layerNorm(x, y, h, 0, n, l.Ln1)
-        a.Apply(plain(f, n, c.Ffn), plain(x, n, h), l.F1)
+        a.Apply(convnet.Plain(f, n, c.Ffn), convnet.Plain(x, n, h), l.F1)
         for i in range n * c.Ffn: f[i] = f[i].Max(0.0)
-        a.Apply(plain(y, n, h), plain(f, n, c.Ffn), l.F2)
+        a.Apply(convnet.Plain(y, n, h), convnet.Plain(f, n, c.Ffn), l.F2)
         for i in range n * h: y[i] += x[i]
         layerNorm(x, y, h, 0, n, l.Ln2)
     }
     stats := Array<F32>(n * 2 * c.Flow)
-    a.Apply(plain(stats, n, 2 * c.Flow), plain(x, n, h), m.Project)
+    a.Apply(convnet.Plain(stats, n, 2 * c.Flow), convnet.Plain(x, n, h), m.Project)
     return x, stats
 }
 
@@ -874,7 +774,7 @@ fn softmax(s mut Array<F32>&, n I64) {
 # ---- the stochastic duration predictor, in reverse ----
 
 # the stack over x (n rows of Hidden), g added first where given
-fn (m Model&) dds(a mut Arith&, x mut Array<F32>&, n I64, d Dds&, g Array<F32>&) {
+fn (m Model&) dds(a mut convnet.Arith&, x mut Array<F32>&, n I64, d Dds&, g Array<F32>&) {
     h := m.C.Hidden
     if g.Len() > 0 {
         for i in range n * h: x[i] += g[i]
@@ -885,7 +785,7 @@ fn (m Model&) dds(a mut Arith&, x mut Array<F32>&, n I64, d Dds&, g Array<F32>&)
         depthwise(y, x, n, h, d.Sep[i], 0, n)
         layerNorm(y, y, h, 0, n, d.N1[i])
         gelu(y, 0, n * h)
-        a.Apply(plain(z, n, h), plain(y, n, h), d.Point[i])
+        a.Apply(convnet.Plain(z, n, h), convnet.Plain(y, n, h), d.Point[i])
         layerNorm(z, z, h, 0, n, d.N2[i])
         gelu(z, 0, n * h)
         for j in range n * h: x[j] += z[j]
@@ -893,14 +793,14 @@ fn (m Model&) dds(a mut Arith&, x mut Array<F32>&, n I64, d Dds&, g Array<F32>&)
 }
 
 # every id's log-duration from the text's hidden states x
-fn (m Model&) logDurations(a mut Arith&, x mut Array<F32>&, n I64, noise F32, r mut rand.Rand&) Array<F32> {
+fn (m Model&) logDurations(a mut convnet.Arith&, x mut Array<F32>&, n I64, noise F32, r mut rand.Rand&) Array<F32> {
     c := m.C
     h := c.Hidden
     g := Array<F32>(n * h)
     t := Array<F32>(n * h)
-    a.Apply(plain(t, n, h), plain(x, n, h), m.Dp.Pre)
+    a.Apply(convnet.Plain(t, n, h), convnet.Plain(x, n, h), m.Dp.Pre)
     m.dds(a, t, n, m.Dp.Stack, Array<F32>(0))
-    a.Apply(plain(g, n, h), plain(t, n, h), m.Dp.Proj)
+    a.Apply(convnet.Plain(g, n, h), convnet.Plain(t, n, h), m.Dp.Proj)
     # the latent, [2 x n]: channel 0 then channel 1
     z := Array<F32>(2 * n)
     for i in range 2 * n: z[i] = F32(r.Normal()) * noise
@@ -916,7 +816,7 @@ fn (m Model&) logDurations(a mut Arith&, x mut Array<F32>&, n I64, noise F32, r 
 }
 
 # a spline flow in reverse over the latent z ([2 x n]), g the text's conditioning
-fn (m Model&) splineFlow(a mut Arith&, z mut Array<F32>&, n I64, g mut Array<F32>&, f SplineFlow&) {
+fn (m Model&) splineFlow(a mut convnet.Arith&, z mut Array<F32>&, n I64, g mut Array<F32>&, f SplineFlow&) {
     c := m.C
     h := c.Hidden
     bins := 3 * c.Bins - 1
@@ -924,9 +824,9 @@ fn (m Model&) splineFlow(a mut Arith&, z mut Array<F32>&, n I64, g mut Array<F32
     for j in range n: x0[j] = z[j]
     t := Array<F32>(n * h)
     p := Array<F32>(n * bins)
-    a.Apply(plain(t, n, h), plain(x0, n, 1), f.Pre)
+    a.Apply(convnet.Plain(t, n, h), convnet.Plain(x0, n, 1), f.Pre)
     m.dds(a, t, n, f.Stack, g)
-    a.Apply(plain(p, n, bins), plain(t, n, h), f.Proj)
+    a.Apply(convnet.Plain(p, n, bins), convnet.Plain(t, n, h), f.Proj)
     root := F32(F64(h).Sqrt())
     for j in range n: z[n + j] = spline(z[n + j], p[j * bins:(j + 1) * bins], c.Bins, c.Tail, root)
 }
@@ -1011,7 +911,7 @@ type Options struct(c Config&) {
 # the waveform of ids (samples in -1 .. 1 at C.Rate) and every id's frames (C.Hop() samples each)
 fn (m Model&) Speak(ids Array<I32>&, o Options&) Array<F32>, Array<I64> {
     c := m.C
-    a := Arith(m.Threads, m.depth())
+    a := convnet.Arith(m.Threads, m.depth())
     r := rand.Rand(o.Seed)
     n := ids.Len()
     x, stats := m.encode(a, ids)
@@ -1039,7 +939,7 @@ fn (m Model&) Speak(ids Array<I32>&, o Options&) Array<F32>, Array<I64> {
 }
 
 # a coupling in reverse over z (frames rows of Flow), its channels flipped first
-fn (m Model&) couple(a mut Arith&, z mut Array<F32>&, n I64, cp Coupling&) {
+fn (m Model&) couple(a mut convnet.Arith&, z mut Array<F32>&, n I64, cp Coupling&) {
     fl := m.C.Flow
     h := m.C.Hidden
     half := fl / 2
@@ -1051,16 +951,16 @@ fn (m Model&) couple(a mut Arith&, z mut Array<F32>&, n I64, cp Coupling&) {
         }
     }
     x := Array<F32>(n * h)
-    a.Apply(plain(x, n, h), mat.Mat<F32>(z, 0, n, half, fl), cp.Pre)
+    a.Apply(convnet.Plain(x, n, h), mat.Mat<F32>(z, 0, n, half, fl), cp.Pre)
     acts := Array<F32>(n * 2 * h)
     gated mut Array<F32>& = Array<F32>(n * h)
     skip := Array<F32>(n * 2 * h)
     out := Array<F32>(n * h)
     for l in range cp.In.Len() {
-        a.Apply(plain(acts, n, 2 * h), plain(x, n, h), cp.In[l])
+        a.Apply(convnet.Plain(acts, n, 2 * h), convnet.Plain(x, n, h), cp.In[l])
         m.rows(n, fn(r0 I64, r1 I64) { gate(gated, acts, h, r0, r1) })
         last := l + 1 == cp.In.Len()
-        a.Apply(plain(skip, n, h if last else 2 * h), plain(gated, n, h), cp.Skip[l])
+        a.Apply(convnet.Plain(skip, n, h if last else 2 * h), convnet.Plain(gated, n, h), cp.Skip[l])
         for t in range n {
             if last {
                 for e in range h: out[t * h + e] += skip[t * h + e]
@@ -1073,7 +973,7 @@ fn (m Model&) couple(a mut Arith&, z mut Array<F32>&, n I64, cp Coupling&) {
         }
     }
     mean := Array<F32>(n * half)
-    a.Apply(plain(mean, n, half), plain(out, n, h), cp.Post)
+    a.Apply(convnet.Plain(mean, n, half), convnet.Plain(out, n, h), cp.Post)
     for t in range n {
         for e in range half: z[t * fl + half + e] -= mean[t * half + e]
     }
@@ -1087,7 +987,7 @@ fn gate(g mut Array<F32>&, acts Array<F32>&, h I64, r0 I64, r1 I64) {
 }
 
 # HiFi-GAN: the latent's n frames to n Hop() samples
-fn (m Model&) decode(a mut Arith&, z mut Array<F32>&, n I64) Array<F32> {
+fn (m Model&) decode(a mut convnet.Arith&, z mut Array<F32>&, n I64) Array<F32> {
     c := m.C
     most I64 = n * c.Initial
     rows I64 = n
@@ -1102,12 +1002,12 @@ fn (m Model&) decode(a mut Arith&, z mut Array<F32>&, n I64) Array<F32> {
     s mut Array<F32>& = Array<F32>(most)
     w mut Array<F32>& = Array<F32>(most)
     t mut Array<F32>& = Array<F32>(most)
-    a.Apply(plain(y, n, c.Initial), plain(z, n, c.Flow), m.DecPre)
+    a.Apply(convnet.Plain(y, n, c.Initial), convnet.Plain(z, n, c.Flow), m.DecPre)
     rows = n
     ch = c.Initial
     kinds := c.ResKernels.Len()
     for i, up in m.Ups {
-        a.Up(u, plain(y, rows, ch), up, c.Slope)
+        a.Up(u, convnet.Plain(y, rows, ch), up, c.Slope)
         rows *= up.S
         ch = up.Out
         for j in range kinds {
@@ -1119,7 +1019,7 @@ fn (m Model&) decode(a mut Arith&, z mut Array<F32>&, n I64) Array<F32> {
         m.rows(rows * ch, fn(e0 I64, e1 I64) { averaged(y, s, F32(kinds), e0, e1) })
     }
     wave := Array<F32>(rows)
-    a.Apply(plain(wave, rows, 1), plain(y, rows, ch), m.DecPost, 0, true, F32(0.01))
+    a.Apply(convnet.Plain(wave, rows, 1), convnet.Plain(y, rows, ch), m.DecPost, 0, true, F32(0.01))
     for e in range rows: wave[e] = wave[e].Tanh()
     return wave
 }
@@ -1140,16 +1040,16 @@ fn averaged(dst mut Array<F32>&, src Array<F32>&, k F32, e0 I64, e1 I64) {
 }
 
 # a residual block over x (rows of ch) in place, t its scratch
-fn (m Model&) res(a mut Arith&, x mut Array<F32>&, t mut Array<F32>&, rows I64, ch I64, b Res&) {
+fn (m Model&) res(a mut convnet.Arith&, x mut Array<F32>&, t mut Array<F32>&, rows I64, ch I64, b Res&) {
     slope := m.C.Slope
     for k in range b.C1.Len() {
         if b.C2.Len() == 0 {
-            a.Apply(plain(t, rows, ch), plain(x, rows, ch), b.C1[k], 0, true, slope)
+            a.Apply(convnet.Plain(t, rows, ch), convnet.Plain(x, rows, ch), b.C1[k], 0, true, slope)
             m.rows(rows * ch, fn(e0 I64, e1 I64) { addTo(x, t, e0, e1) })
             continue
         }
-        a.Apply(plain(t, rows, ch), plain(x, rows, ch), b.C1[k], 0, true, slope)
-        a.Apply(plain(x, rows, ch), plain(t, rows, ch), b.C2[k], 0, true, slope, true)
+        a.Apply(convnet.Plain(t, rows, ch), convnet.Plain(x, rows, ch), b.C1[k], 0, true, slope)
+        a.Apply(convnet.Plain(x, rows, ch), convnet.Plain(t, rows, ch), b.C2[k], 0, true, slope, true)
     }
 }
 

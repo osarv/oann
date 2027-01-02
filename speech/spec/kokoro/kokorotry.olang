@@ -1,0 +1,176 @@
+# The Kokoro promises tried for real (spec thread, blind), for those Eldprov answers UNKNOWN.
+# From oann's root: cp it there, `olang kokorotry.olang DIR SCRATCH [encode|speak|say|voices|models|bent]`. DIR holds model.onnx, tokenizer.json and voice.bin;
+# SCRATCH is an empty folder for damaged copies. Prints each broken promise once and a count. A crash is a broken promise.
+import "std/os"
+import "speech/g2p"
+import "speech/kokoro"
+
+type Dice struct(s I64) { s }
+fn (d mut Dice&) Roll(n I64) I64 {
+    d.s = (d.s * 1103515245 + 12345) % 2147483648
+    return (d.s / 65536) % n
+}
+
+broken mut Vec<String> = Vec<String>()
+looked mut I64 = 0
+fn must(ok Bool, what String&) {
+    looked += 1
+    if ok or what in broken: return
+    broken.Push(what)
+    Println("BROKEN: " + what)
+}
+
+fn sound(x Array<F32>&) Bool {
+    for i in range x.Len() {
+        if not (x[i] > -100.0 and x[i] < 100.0): return false      # also false for NaN
+    }
+    return true
+}
+fn same(a Array<F32>&, b Array<F32>&) Bool {
+    if a.Len() != b.Len(): return false
+    for i in range a.Len() { if a[i] != b[i]: return false }
+    return true
+}
+
+fn encode(m kokoro.Model&, d mut Dice&) ? {
+    parts := Vec<String>["h", "ə", "l", "ˈ", "o", "ʊ", " ", ".", ",", "日", "😀", "\n", "\t", "@", "0", "$", "ː", "^", "\"", "\\"]
+    for _ in range 2000 {
+        s := ""
+        n := d.Roll(40)
+        for _ in range n: s += parts[d.Roll(parts.Len())]
+        ids := try m.Encode(s)
+        must(ids.Len() >= 2 and ids.Len() <= n + 2, "Encode: at most one number a character, between two 0s")
+        if ids.Len() < 2: continue
+        must(ids[0] == 0 and ids[ids.Len() - 1] == 0, "Encode: starts and ends with 0")
+        for i in range ids.Len(): must(ids[i] >= 0, "Encode: no number below 0")
+    }
+    must((try m.Encode("")).Len() == 2, "Encode: nothing is two 0s")
+    must((try m.Encode("日😀")).Len() == 2, "Encode: unknown characters are left out")
+    must((try m.Encode("h日o")).Len() == 4, "Encode: only the unknown ones are left out")
+    must(kokoro.Phonemes("").Len() == 0, "Phonemes: nothing from nothing")
+}
+
+fn fails(m mut kokoro.Model&, ids Array<I64>&, v kokoro.Voice&, speed F32) String {
+    x := try m.Speak(ids, v, speed) catch { return "error" }
+    must(sound(x), "Speak: a sample that is no number or far too loud")
+    return "sound"
+}
+
+fn speak(m mut kokoro.Model&, v kokoro.Voice&) ? {
+    ids := try m.Encode("həlˈoʊ wˈɜɹld.")
+    a := try m.Speak(ids, v, 1.0)
+    must(a.Len() > kokoro.Rate / 4 and a.Len() < kokoro.Rate * 5, "Speak: two words take a quarter to five seconds")
+    must(sound(a), "Speak: a sample that is no number or far too loud")
+    must(same(a, try m.Speak(ids, v, 1.0)), "Speak: the same again sounds the same")
+    other := try m.Speak(try m.Encode("ɡʊd mˈɔɹnɪŋ."), v, 1.0)
+    must(not same(a, other), "Speak: other words sound different")
+    must(same(a, try m.Speak(ids, v, 1.0)), "Speak: nothing left from the sentence before")
+    must((try m.Speak(ids, v, 2.0)).Len() < a.Len(), "Speak: faster is shorter")
+    must(fails(m, Array<I64>(2000), v, 1.0) == "error", "Speak: far too many ids is an error")
+    bad := try m.Encode("həlˈoʊ")
+    bad[1] = 1000000
+    must(fails(m, bad, v, 1.0) == "error", "Speak: an id the model lacks is an error")
+    bad[1] = -5
+    must(fails(m, bad, v, 1.0) == "error", "Speak: an id below 0 is an error")
+    fails(m, Array<I64>(0), v, 1.0)
+    fails(m, Array<I64>(1), v, 1.0)
+    fails(m, Array<I64>(2), v, 1.0)
+}
+
+fn say(m mut kokoro.Model&, v kokoro.Voice&) {
+    g := g2p.G2p.Parse("")
+    long := ""
+    for _ in range 400: long += "and so on "
+    for s in Vec<String>["Hello.", "", " ", "...", "日本", "😀", "\n\n", "1999, 3.5!", "a", long] {
+        x := try m.Say(g, s, v) catch { continue }
+        must(sound(x), "Say: a sample that is no number or far too loud")
+    }
+}
+
+fn voice(path String&) Bool {
+    try kokoro.Voice.Load(path) catch { return false }
+    return true
+}
+fn damagedVoices(dir String&, scratch String&) ? {
+    whole := try os.ReadFile(dir + "/voice.bin")
+    p := scratch + "/voice.bin"
+    must(not voice(scratch + "/none.bin"), "Voice.Load: a missing file is an error")
+    for n in Vec<I64>[0, 1, 3, 1023, whole.Len() - 1, whole.Len() - 4] {
+        try os.WriteFile(p, whole[0:n])
+        must(not voice(p), "Voice.Load: a file cut short is an error")
+    }
+    try os.WriteFile(p, whole + "x")
+    must(not voice(p), "Voice.Load: a file with a byte too many is an error")
+}
+
+fn model(path String&, tokenizer String&) Bool {
+    try kokoro.Model.Load(path, tokenizer) catch { return false }
+    return true
+}
+fn spoken(path String&, tokenizer String&, voicePath String&) String ? {
+    v := try kokoro.Voice.Load(voicePath)
+    m := try kokoro.Model.Load(path, tokenizer) catch { return "error" }
+    ids := try m.Encode("hhh") catch { return "error" }
+    return fails(m, ids, v, 1.0)
+}
+# Bytes of the model's own description changed, its weights left alone (it may still load: then it must speak or refuse).
+fn bentModels(dir String&, scratch String&) ? {
+    whole := try os.ReadFile(dir + "/model.onnx")
+    d := Dice(7)
+    p := scratch + "/model.onnx"
+    for _ in range 12 {
+        at := d.Roll(20000)
+        cut := whole.Len() - 1 - d.Roll(60000)
+        try os.WriteFile(p, whole[0:at] + "\u{7F}" + whole[at + 1:cut] + "\u{7F}" + whole[cut + 1:whole.Len()])
+        try spoken(p, dir + "/tokenizer.json", dir + "/voice.bin")
+        looked += 1
+    }
+}
+fn damagedModels(dir String&, scratch String&) ? {
+    good := dir + "/model.onnx"
+    tok := dir + "/tokenizer.json"
+    t := scratch + "/tokenizer.json"
+    text := try os.ReadFile(tok)
+    for s in Vec<String>["", "{", "[]", "{}", "null", "{\"model\":{}}", "{\"model\":{\"vocab\":[]}}", "{\"model\":{\"vocab\":{\"a\":\"x\"}}}"] {
+        try os.WriteFile(t, s)
+        must(not model(good, t), "Model.Load: a tokenizer that is none is an error")
+    }
+    try os.WriteFile(t, text[0:text.Len() / 2])
+    must(not model(good, t), "Model.Load: a tokenizer cut short is an error")
+    # numbers the model has no row for: refused at Load or at Speak, never looked up
+    for n in Vec<String>["1000000", "-5", "900000000000"] {
+        try os.WriteFile(t, text.Replace("\"h\": 50", "\"h\": " + n).Replace("\"h\":50", "\"h\":" + n))
+        must(try spoken(good, t, dir + "/voice.bin") == "error", "a tokenizer with numbers the model lacks is an error")
+    }
+    whole := try os.ReadFile(good)
+    p := scratch + "/model.onnx"
+    for n in Vec<I64>[0, 1, 100, 100000, whole.Len() / 2, whole.Len() - 1000000] {
+        try os.WriteFile(p, whole[0:n])
+        must(not model(p, tok), "Model.Load: a model cut short is an error")
+    }
+    must(not model(tok, tok), "Model.Load: another kind of file is an error")
+    must(not model(scratch + "/none.onnx", tok), "Model.Load: a missing file is an error")
+}
+
+fn main() ? {
+    a := os.Args()
+    if a.Len() < 3 {
+        Println("usage: kokorotry DIR SCRATCH [encode|speak|say|voices|models|bent]")
+        return
+    }
+    dir := a[1]
+    scratch := a[2]
+    part := a[3] if a.Len() > 3 else "all"
+    all := part == "all"
+    if all or part == "voices": try damagedVoices(dir, scratch)
+    if all or part == "models": try damagedModels(dir, scratch)
+    if all or part == "bent": try bentModels(dir, scratch)
+    if all or part in Vec<String>["encode", "speak", "say"] {
+        m := try kokoro.Model.Load(dir + "/model.onnx", dir + "/tokenizer.json")
+        v := try kokoro.Voice.Load(dir + "/voice.bin")
+        if all or part == "encode": try encode(m, Dice(20270102))
+        if all or part == "speak": try speak(m, v)
+        if all or part == "say": say(m, v)
+    }
+    Println(part + ": " + $broken.Len() + " broken; " + $looked + " looked at")
+}

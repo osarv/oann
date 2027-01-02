@@ -1,0 +1,39 @@
+# Kokoro's speed on this machine: a sentence spoken at each thread count, and the seconds of compute per second of
+# speech (below 1, a sentence ready while the one before plays; no pause).
+#
+#     olang build -output build/bench_kokoro bench/kokoro.olang
+#     build/bench_kokoro DIR [threads ...]      # DIR: model.onnx, tokenizer.json, af_heart.bin
+
+import "std/os"
+import "std/time"
+import "../speech/kokoro"
+
+# "The weather today is mostly sunny, with a high of twelve degrees." in Kokoro's phonemes
+text String = "ðə wˈɛðəɹ tədˈA ɪz mˈOstli sˈʌni, wɪð ə hˈI ʌv twˈɛlv dᵊɡɹˈiz."
+
+fn main() ? {
+    args := os.Args()
+    if args.Len() < 2 {
+        Println("usage: bench_kokoro DIR [threads ...]")
+        return
+    }
+    d := args[1]
+    t := time.Now()
+    m := try kokoro.Model.Load(d + "/model.onnx", d + "/tokenizer.json")
+    v := try kokoro.Voice.Load(d + "/af_heart.bin")
+    Println("loaded in " + $(time.Since(t) / 1000000) + " ms")
+    counts := Vec<I64>()
+    for i in range 2, args.Len(): counts.Push(try args[i].ParseInt())
+    if counts.Len() == 0: counts.Push(m.Threads)
+    ids := try m.Encode(text)
+    for n in counts {
+        m.Threads = n
+        for round in range 3 {
+            t = time.Now()
+            x := try m.Speak(ids, v, 1.0)
+            took := F64(time.Since(t)) / 1e9
+            said := F64(x.Len()) / F64(kokoro.Rate)
+            Println($n + " threads, round " + $round + ": " + $said + " s of speech in " + $took + " s, " + $(took / said) + " s per second")
+        }
+    }
+}

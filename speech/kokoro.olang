@@ -1,0 +1,1017 @@
+# speech/kokoro - Kokoro-82M text to speech (hexgrad/Kokoro-82M, Apache 2.0; a StyleTTS 2 predictor with an iSTFTNet
+# vocoder) run for inference: phoneme ids and a voice's style in, F32 samples at Rate out. It reads the published ONNX
+# export (onnx-community/Kokoro-82M-v1.0-ONNX, onnx/model.onnx), whose weights io/onnx takes by the graph's node
+# names; the graph itself is not run, the arithmetic is written here, following the reference's Python.
+#
+# The network, in the order it runs:
+#   - an ALBERT encoder over the phoneme ids (12 passes of one shared layer), projected to 512;
+#   - the prosody predictor: three bidirectional LSTMs each followed by a style-adaptive LayerNorm, then an LSTM and a
+#     projection giving every id's frames (40 a second);
+#   - the frames expanded; an LSTM and three style-adaptive residual blocks each for pitch (F0) and energy (N);
+#   - a second text encoder (three convolutions and an LSTM), expanded the same way;
+#   - the decoder: residual blocks to 1024 channels, then the generator - transposed convolutions and blocks of dilated
+#     convolutions with the Snake activation, a sine source made from F0 joining at each stage - to the magnitudes and
+#     phases of a short-time Fourier transform, inverted to samples.
+#
+# The export has no randomness: the reference's noise in the sine source is not in it, so a text is spoken one way.
+# Layout: every signal is time-major, a row a step (speech/convnet). F32 throughout.
+#
+#     m := try Model.Load(dir + "/model.onnx", dir + "/tokenizer.json")
+#     v := try Voice.Load(dir + "/af_heart.bin")
+#     samples := try m.Speak(try m.Encode(ipa), v, 1.0)
+
+import "std/json"
+import "std/os"
+import "std/time"
+import "std/utf8"
+import "../io/onnx"
+import "../kernels/gemm"
+import "../kernels/mat"
+import "convnet"
+import "g2p"
+import "mel"
+
+type KokoroError error {
+    Malformed(what String)
+    TooLong                     # more phonemes than the voice has a style for
+}
+
+Rate I64 = 24000
+Dim I64 = 512                   # the predictor's and the text encoder's channels
+Style I64 = 128                 # a voice's style: half for the decoder, half for the predictor
+
+# ---- the weights ----
+
+type weights struct(f onnx.File&) {
+    f
+    nodes mut Map<String, I64>& = Map<String, I64>()
+}
+
+fn (w weights&) floats(name String&, n I64) Array<F32> ? KokoroError {
+    a :~ try w.f.Floats(name) catch { error KokoroError.Malformed("no tensor " + name) }
+    if a.Len() != n: error KokoroError.Malformed(name + " has " + $a.Len() + " elements, not " + $n)
+    return a
+}
+
+# input k of the node of that name
+fn (w weights&) input(node String&, k I64) String& ? KokoroError {
+    i := try w.nodes.Get(node) catch { error KokoroError.Malformed("no node " + node) }
+    if k >= w.f.Nodes[i].Inputs.Len(): error KokoroError.Malformed(node + " has no input " + $k)
+    return w.f.Nodes[i].Inputs[k]
+}
+
+# a convolution's weights and (where the node has one) bias
+fn (w weights&) conv(c mut convnet.Conv&, node String&) ? KokoroError {
+    c.W ~ try w.floats(try w.input(node, 1), c.W.Len())
+    i := try w.nodes.Get(node) catch { error KokoroError.Malformed("no node " + node) }
+    if w.f.Nodes[i].Inputs.Len() > 2: c.Bias ~ try w.floats(w.f.Nodes[i].Inputs[2], c.Out)
+}
+
+# a transposed convolution's weights ([In x Out x K]) into its phases: phase r's tap m is tap r + S m
+fn (w weights&) up(u mut convnet.Up&, node String&) ? KokoroError {
+    all := try w.floats(try w.input(node, 1), u.In * u.Out * u.K)
+    bias := try w.floats(try w.input(node, 2), u.Out)
+    m := u.K / u.S
+    for ph in range u.S {
+        c := u.Phases[ph]
+        for o in range u.Out: c.Bias[o] = bias[o]
+        for o in range u.Out {
+            for i in range u.In {
+                for t in range m: c.W[(o * u.In + i) * m + t] = all[(i * u.Out + o) * u.K + ph + u.S * t]
+            }
+        }
+    }
+}
+
+# y = x W + b: W [In x Out] (a MatMul of the export)
+type Linear struct(In I64, Out I64) {
+    In
+    Out
+    W mut Array<F32>& = Array<F32>(In * Out)
+    B mut Array<F32>& = Array<F32>(Out)
+}
+
+fn (w weights&) linear(l mut Linear&, node String&, bias String&) ? KokoroError {
+    l.W ~ try w.floats(try w.input(node, 1), l.W.Len())
+    l.B ~ try w.floats(bias, l.Out)
+}
+
+# a style's projection to the gains and offsets of n channels: y = s W^T + b, W [2n x 128]
+type Fc struct(n I64) {
+    N I64 = n
+    W mut Array<F32>& = Array<F32>(2 * n * Style)
+    B mut Array<F32>& = Array<F32>(2 * n)
+}
+
+fn (w weights&) fc(l mut Fc&, prefix String&) ? KokoroError {
+    l.W ~ try w.floats(prefix + ".weight", l.W.Len())
+    l.B ~ try w.floats(prefix + ".bias", l.B.Len())
+}
+
+# 2n numbers: a gain less 1 for each channel, then an offset for each
+fn (l Fc&) of(style Array<F32>&) Array<F32> {
+    out := Array<F32>(2 * l.N)
+    for i in range 2 * l.N {
+        s := l.B[i]
+        for j in range Style: s += l.W[i * Style + j] * style[j]
+        out[i] = s
+    }
+    return out
+}
+
+# a LayerNorm's gains and offsets
+type Norm struct(n I64) {
+    G mut Array<F32>& = Array<F32>(n)
+    B mut Array<F32>& = Array<F32>(n)
+}
+
+fn (w weights&) norm(n mut Norm&, prefix String&, gain String&, bias String&) ? KokoroError {
+    n.G ~ try w.floats(prefix + gain, n.G.Len())
+    n.B ~ try w.floats(prefix + bias, n.B.Len())
+}
+
+# ---- the layers ----
+
+# one direction pair of an LSTM, in ONNX's layout: gates in the order input, output, forget, cell
+type Lstm struct(In I64, H I64) {
+    In
+    H
+    W mut Array<F32>& = Array<F32>(2 * 4 * H * In)
+    R mut Array<F32>& = Array<F32>(2 * 4 * H * H)
+    Bias mut Array<F32>& = Array<F32>(2 * 8 * H)
+}
+
+fn (w weights&) lstm(l mut Lstm&, node String&) ? KokoroError {
+    l.W ~ try w.floats(try w.input(node, 1), l.W.Len())
+    l.R ~ try w.floats(try w.input(node, 2), l.R.Len())
+    l.Bias ~ try w.floats(try w.input(node, 3), l.Bias.Len())
+}
+
+# x (n rows of In) through both directions: n rows of 2H, the forward half first
+fn (l mut Lstm&) run(a mut convnet.Arith&, x mut Array<F32>&, n I64) Array<F32> {
+    h := l.H
+    out := Array<F32>(n * 2 * h)
+    # every step's W x at once, [n x 8H]: the forward gates, then the backward ones
+    in_ := Array<F32>(n * 8 * h)
+    for dir in range 2 {
+        gemm.Gemm(a.Wide, mat.Mat<F32>(in_, dir * 4 * h, n, 4 * h, 8 * h), convnet.Plain(x, n, l.In), false, mat.Mat<F32>(l.W, dir * 4 * h * l.In, 4 * h, l.In, l.In), true)
+    }
+    join {
+        spawn l.direction(out, in_, n, 0)
+        spawn l.direction(out, in_, n, 1)
+    }
+    return out
+}
+
+# the recurrence of one direction over the gates' inputs, into its half of out
+fn (l Lstm&) direction(out mut Array<F32>&, inputs Array<F32>&, n I64, dir I64) {
+    h := l.H
+    hid := Array<F32>(h)
+    cell := Array<F32>(h)
+    g := Array<F32>(4 * h)
+    for step in range n {
+        t := step if dir == 0 else n - 1 - step
+        for i in range 4 * h {
+            row :~ l.R[(dir * 4 * h + i) * h:(dir * 4 * h + i + 1) * h]
+            g[i] = inputs[t * 8 * h + dir * 4 * h + i] + l.Bias[dir * 8 * h + i] + l.Bias[dir * 8 * h + 4 * h + i] + (row * hid).Sum<F32>()
+        }
+        for i in range h {
+            cell[i] = sigmoid(g[2 * h + i]) * cell[i] + sigmoid(g[i]) * g[3 * h + i].Tanh()
+            hid[i] = sigmoid(g[h + i]) * cell[i].Tanh()
+            out[t * 2 * h + dir * h + i] = hid[i]
+        }
+    }
+}
+
+fn sigmoid(x F32) F32 { return 1.0 / (1.0 + (-x).Exp()) }
+
+# x (n rows) through a Linear into n rows
+fn (l mut Linear&) run(a mut convnet.Arith&, x mut Array<F32>&, n I64) Array<F32> {
+    y := Array<F32>(n * l.Out)
+    gemm.Gemm(a.Wide, convnet.Plain(y, n, l.Out), convnet.Plain(x, n, l.In), false, convnet.Plain(l.W, l.In, l.Out), false, epi = gemm.Epilogue.Bias(l.B))
+    return y
+}
+
+# a convolution of x (n rows of c.In) into rows rows
+fn apply(a mut convnet.Arith&, x mut Array<F32>&, n I64, c convnet.Conv&, rows I64) Array<F32> {
+    y := Array<F32>(rows * c.Out)
+    a.Apply(convnet.Plain(y, rows, c.Out), convnet.Plain(x, n, c.In), c)
+    return y
+}
+
+fn leaky(x mut Array<F32>&, slope F32) {
+    for i in range x.Len() {
+        if x[i] < 0.0: x[i] *= slope
+    }
+}
+
+# LayerNorm of every row, then the gains and offsets
+fn layerNorm(x mut Array<F32>&, n I64, width I64, g Array<F32>&, b Array<F32>&, eps F64) {
+    for r in range n {
+        o := r * width
+        s F64 = 0.0
+        for i in range width: s += F64(x[o + i])
+        mean := s / F64(width)
+        v F64 = 0.0
+        for i in range width: v += (F64(x[o + i]) - mean) * (F64(x[o + i]) - mean)
+        inv := 1.0 / (v / F64(width) + eps).Sqrt()
+        for i in range width: x[o + i] = F32((F64(x[o + i]) - mean) * inv) * g[i] + b[i]
+    }
+}
+
+# the style-adaptive LayerNorm: (1 + gain) LayerNorm(x) + offset
+fn adaLayerNorm(x mut Array<F32>&, n I64, width I64, style Array<F32>&) {
+    g := Array<F32>[1.0 + style[i] for i in range width]
+    b := Array<F32>[style[width + i] for i in range width]
+    layerNorm(x, n, width, g, b, 1e-5)
+}
+
+# the style-adaptive instance norm: each channel normalised over time, then (1 + gain) and offset
+fn adaIn(x mut Array<F32>&, n I64, width I64, style Array<F32>&) {
+    mean := Array<F64>(width)
+    var := Array<F64>(width)
+    for r in range n {
+        for c in range width: mean[c] += F64(x[r * width + c])
+    }
+    for c in range width: mean[c] /= F64(n)
+    for r in range n {
+        for c in range width: var[c] += (F64(x[r * width + c]) - mean[c]) * (F64(x[r * width + c]) - mean[c])
+    }
+    m := Array<F32>[F32(mean[c]) for c in range width]
+    k := Array<F32>[F32((1.0 / (var[c] / F64(n) + 1e-5).Sqrt()) * F64(1.0 + style[c])) for c in range width]
+    for r in range n {
+        for c in range width: x[r * width + c] = (x[r * width + c] - m[c]) * k[c] + style[width + c]
+    }
+}
+
+# rows of a (wa wide) and of b (wb wide) side by side
+fn beside(a Array<F32>&, wa I64, b Array<F32>&, wb I64, n I64) Array<F32> {
+    out := Array<F32>(n * (wa + wb))
+    for r in range n {
+        for i in range wa: out[r * (wa + wb) + i] = a[r * wa + i]
+        for i in range wb: out[r * (wa + wb) + wa + i] = b[r * wb + i]
+    }
+    return out
+}
+
+# every row's style beside it
+fn styled(x Array<F32>&, n I64, width I64, style Array<F32>&) Array<F32> {
+    s := Array<F32>(n * Style)
+    for r in range n {
+        for i in range Style: s[r * Style + i] = style[i]
+    }
+    return beside(x, width, s, Style, n)
+}
+
+# row i of x repeated frames[i] times
+fn expand(x Array<F32>&, width I64, frames Array<I64>&, total I64) Array<F32> {
+    out := Array<F32>(total * width)
+    at I64 = 0
+    for i, f in frames {
+        for _ in range f {
+            for c in range width: out[at * width + c] = x[i * width + c]
+            at += 1
+        }
+    }
+    return out
+}
+
+# ---- the text encoders ----
+
+Embed I64 = 128
+Hidden I64 = 768
+Heads I64 = 12
+Layers I64 = 12
+Ffn I64 = 2048
+Vocab I64 = 178
+Positions I64 = 512
+
+type Albert struct() {
+    Words mut Array<F32>& = Array<F32>(Vocab * Embed)
+    Where mut Array<F32>& = Array<F32>(Positions * Embed)
+    Kind mut Array<F32>& = Array<F32>(2 * Embed)
+    First Norm = Norm(Embed)
+    Widen Linear = Linear(Embed, Hidden)
+    Q Linear = Linear(Hidden, Hidden)
+    K Linear = Linear(Hidden, Hidden)
+    V Linear = Linear(Hidden, Hidden)
+    O Linear = Linear(Hidden, Hidden)
+    AfterAttention Norm = Norm(Hidden)
+    Up Linear = Linear(Hidden, Ffn)
+    Down Linear = Linear(Ffn, Hidden)
+    AfterFfn Norm = Norm(Hidden)
+}
+
+fn (w weights&) albert(m mut Albert&) ? KokoroError {
+    e := "encoder.bert.embeddings."
+    m.Words ~ try w.floats(e + "word_embeddings.weight", m.Words.Len())
+    m.Where ~ try w.floats(e + "position_embeddings.weight", m.Where.Len())
+    m.Kind ~ try w.floats(e + "token_type_embeddings.weight", m.Kind.Len())
+    try w.norm(m.First, e + "LayerNorm", ".weight", ".bias")
+    top := "/encoder/bert/encoder/"
+    t := "encoder.bert.encoder."
+    try w.linear(m.Widen, top + "embedding_hidden_mapping_in/MatMul", t + "embedding_hidden_mapping_in.bias")
+    p := top + "albert_layer_groups.0/albert_layers.0/"
+    n := t + "albert_layer_groups.0.albert_layers.0."
+    try w.linear(m.Q, p + "attention/query/MatMul", n + "attention.query.bias")
+    try w.linear(m.K, p + "attention/key/MatMul", n + "attention.key.bias")
+    try w.linear(m.V, p + "attention/value/MatMul", n + "attention.value.bias")
+    try w.linear(m.O, p + "attention/dense/MatMul", n + "attention.dense.bias")
+    try w.norm(m.AfterAttention, n + "attention.LayerNorm", ".weight", ".bias")
+    try w.linear(m.Up, p + "ffn/MatMul", n + "ffn.bias")
+    try w.linear(m.Down, p + "ffn_output/MatMul", n + "ffn_output.bias")
+    try w.norm(m.AfterFfn, n + "full_layer_layer_norm", ".weight", ".bias")
+}
+
+# the ids' hidden states, [n x Hidden]
+fn (m mut Albert&) run(a mut convnet.Arith&, ids Array<I64>&) Array<F32> {
+    n := ids.Len()
+    e := Array<F32>(n * Embed)
+    for t, id in ids {
+        for c in range Embed: e[t * Embed + c] = m.Words[id * Embed + c] + m.Kind[c] + m.Where[t * Embed + c]
+    }
+    layerNorm(e, n, Embed, m.First.G, m.First.B, 1e-12)
+    x mut Array<F32>& = m.Widen.run(a, e, n)
+    for _ in range Layers {
+        att := m.attend(a, x, n)
+        o := m.O.run(a, att, n)
+        for i in range o.Len(): o[i] += x[i]
+        layerNorm(o, n, Hidden, m.AfterAttention.G, m.AfterAttention.B, 1e-12)
+        up := m.Up.run(a, o, n)
+        gelu(up)
+        down := m.Down.run(a, up, n)
+        for i in range down.Len(): down[i] += o[i]
+        layerNorm(down, n, Hidden, m.AfterFfn.G, m.AfterFfn.B, 1e-12)
+        x ~ down
+    }
+    return x
+}
+
+# GELU, the tanh form
+fn gelu(x mut Array<F32>&) {
+    for i in range x.Len() {
+        v := x[i]
+        x[i] = F32(0.5) * v * (1.0 + (F32(0.7978845834732056) * (v + F32(0.044714998453855515) * v * v * v)).Tanh())
+    }
+}
+
+fn (m mut Albert&) attend(a mut convnet.Arith&, x mut Array<F32>&, n I64) Array<F32> {
+    hd := Hidden / Heads
+    q := m.Q.run(a, x, n)
+    k := m.K.run(a, x, n)
+    v := m.V.run(a, x, n)
+    out := Array<F32>(n * Hidden)
+    s := Array<F32>(n * n)
+    scale := F32(1.0) / F32(F64(hd).Sqrt())
+    for h in range Heads {
+        gemm.Gemm(a.Wide, convnet.Plain(s, n, n), mat.Mat<F32>(q, h * hd, n, hd, Hidden), false, mat.Mat<F32>(k, h * hd, n, hd, Hidden), true, alpha = scale)
+        for t in range n: softmax(s, t * n, n)
+        gemm.Gemm(a.Wide, mat.Mat<F32>(out, h * hd, n, hd, Hidden), convnet.Plain(s, n, n), false, mat.Mat<F32>(v, h * hd, n, hd, Hidden), false)
+    }
+    return out
+}
+
+fn softmax(s mut Array<F32>&, at I64, n I64) {
+    top := s[at]
+    for i in range 1, n: top = top.Max(s[at + i])
+    sum F32 = 0.0
+    for i in range n {
+        s[at + i] = (s[at + i] - top).Exp()
+        sum += s[at + i]
+    }
+    inv := 1.0 / sum
+    for i in range n: s[at + i] *= inv
+}
+
+# the second text encoder: embeddings, three convolutions, an LSTM
+type TextEncoder struct() {
+    Words mut Array<F32>& = Array<F32>(Vocab * Dim)
+    C mut Array<convnet.Conv>& = Array<convnet.Conv>[convnet.Conv(Dim, Dim, 5), convnet.Conv(Dim, Dim, 5), convnet.Conv(Dim, Dim, 5)]
+    N mut Array<Norm>& = Array<Norm>[Norm(Dim), Norm(Dim), Norm(Dim)]
+    Rnn Lstm = Lstm(Dim, Dim / 2)
+}
+
+fn (w weights&) textEncoder(m mut TextEncoder&) ? KokoroError {
+    m.Words ~ try w.floats("encoder.text_encoder.embedding.weight", m.Words.Len())
+    for i in range 3 {
+        try w.conv(m.C[i], "/encoder/text_encoder/cnn." + $i + "/cnn." + $i + ".0/Conv")
+        try w.norm(m.N[i], "encoder.text_encoder.cnn." + $i + ".1", ".gamma", ".beta")
+    }
+    try w.lstm(m.Rnn, "/encoder/text_encoder/lstm/LSTM")
+}
+
+fn (m mut TextEncoder&) run(a mut convnet.Arith&, ids Array<I64>&) Array<F32> {
+    n := ids.Len()
+    x mut Array<F32>& = Array<F32>(n * Dim)
+    for t, id in ids {
+        for c in range Dim: x[t * Dim + c] = m.Words[id * Dim + c]
+    }
+    for i in range 3 {
+        y := apply(a, x, n, m.C[i], n)
+        layerNorm(y, n, Dim, m.N[i].G, m.N[i].B, 1e-5)
+        leaky(y, F32(0.2))
+        x ~ y
+    }
+    return m.Rnn.run(a, x, n)
+}
+
+# ---- the prosody predictor ----
+
+# an adaptive-instance-norm residual block: norm, leaky ReLU, (upsample,) convolution, norm, leaky ReLU, convolution,
+# added to the input (upsampled, and through a 1x1 where the channels change), over sqrt 2
+type Block struct(In I64, Out I64, Double Bool) {
+    In
+    Out
+    Double
+    N1 Fc = Fc(In)
+    N2 Fc = Fc(Out)
+    C1 convnet.Conv = convnet.Conv(In, Out, 3)
+    C2 convnet.Conv = convnet.Conv(Out, Out, 3)
+    Short convnet.Conv = convnet.Conv(In, Out)
+    Pool mut Array<F32>& = Array<F32>(In * 3 if Double else 0)   # depthwise transposed, [In x 3]
+    PoolBias mut Array<F32>& = Array<F32>(In if Double else 0)
+}
+
+# at: the block's node path ("/encoder/F0.1/"), fc: its norms' tensor prefix
+fn (w weights&) block(b mut Block&, at String&, fc String&) ? KokoroError {
+    try w.fc(b.N1, fc + ".norm1.fc")
+    try w.fc(b.N2, fc + ".norm2.fc")
+    try w.conv(b.C1, at + "conv1/Conv")
+    try w.conv(b.C2, at + "conv2/Conv")
+    if b.In != b.Out: try w.conv(b.Short, at + "conv1x1/Conv")
+    if b.Double {
+        b.Pool ~ try w.floats(try w.input(at + "pool/ConvTranspose", 1), b.In * 3)
+        b.PoolBias ~ try w.floats(try w.input(at + "pool/ConvTranspose", 2), b.In)
+    }
+}
+
+# x: n rows of In; the result has n rows of Out, 2n where the block doubles
+fn (b mut Block&) run(a mut convnet.Arith&, x mut Array<F32>&, n I64, style Array<F32>&) Array<F32> {
+    y mut Array<F32>& = Array<F32>[v for v in x]
+    adaIn(y, n, b.In, b.N1.of(style))
+    leaky(y, F32(0.2))
+    rows := n
+    if b.Double {
+        rows = 2 * n
+        y ~ b.pool(y, n)
+    }
+    h := apply(a, y, rows, b.C1, rows)
+    adaIn(h, rows, b.Out, b.N2.of(style))
+    leaky(h, F32(0.2))
+    out := apply(a, h, rows, b.C2, rows)
+    short mut Array<F32>& = Array<F32>(rows * b.In)
+    step := rows / n
+    for r in range rows {
+        for c in range b.In: short[r * b.In + c] = x[(r / step) * b.In + c]
+    }
+    if b.In != b.Out: short ~ apply(a, short, rows, b.Short, rows)
+    k := F32(1.4142135381698608)
+    for i in range out.Len(): out[i] = (out[i] + short[i]) / k
+    return out
+}
+
+# the depthwise transposed convolution of stride 2: row j sums x's rows i by tap j - 2i + 1
+fn (b Block&) pool(x Array<F32>&, n I64) Array<F32> {
+    y := Array<F32>(2 * n * b.In)
+    for j in range 2 * n {
+        for c in range b.In {
+            s := b.PoolBias[c]
+            for i in range j / 2 - 1, j / 2 + 2 {
+                k := j - 2 * i + 1
+                if i >= 0 and i < n and k >= 0 and k < 3: s += x[i * b.In + c] * b.Pool[c * 3 + k]
+            }
+            y[j * b.In + c] = s
+        }
+    }
+    return y
+}
+
+type Predictor struct() {
+    Rnns mut Array<Lstm>& = Array<Lstm>[Lstm(Dim + Style, Dim / 2), Lstm(Dim + Style, Dim / 2), Lstm(Dim + Style, Dim / 2)]
+    Norms mut Array<Fc>& = Array<Fc>[Fc(Dim), Fc(Dim), Fc(Dim)]
+    Durations Lstm = Lstm(Dim + Style, Dim / 2)
+    Bins Linear = Linear(Dim, 50)
+    Shared Lstm = Lstm(Dim + Style, Dim / 2)
+    F0 mut Array<Block>& = Array<Block>[Block(Dim, Dim, false), Block(Dim, Dim / 2, true), Block(Dim / 2, Dim / 2, false)]
+    N mut Array<Block>& = Array<Block>[Block(Dim, Dim, false), Block(Dim, Dim / 2, true), Block(Dim / 2, Dim / 2, false)]
+    F0Out convnet.Conv = convnet.Conv(Dim / 2, 1)
+    NOut convnet.Conv = convnet.Conv(Dim / 2, 1)
+}
+
+fn (w weights&) predictor(p mut Predictor&) ? KokoroError {
+    for i in range 3 {
+        try w.lstm(p.Rnns[i], "/encoder/predictor/text_encoder/lstms." + $(2 * i) + "/LSTM")
+        try w.fc(p.Norms[i], "encoder.predictor.text_encoder.lstms." + $(2 * i + 1) + ".fc")
+    }
+    try w.lstm(p.Durations, "/encoder/predictor/lstm/LSTM")
+    try w.linear(p.Bins, "/encoder/predictor/duration_proj/linear_layer/MatMul", "encoder.predictor.duration_proj.linear_layer.bias")
+    try w.lstm(p.Shared, "/encoder/shared/LSTM")
+    for i in range 3 {
+        try w.block(p.F0[i], "/encoder/F0." + $i + "/", "encoder.predictor.F0." + $i)
+        try w.block(p.N[i], "/encoder/N." + $i + "/", "encoder.predictor.N." + $i)
+    }
+    try w.conv(p.F0Out, "/encoder/F0_proj/Conv")
+    try w.conv(p.NOut, "/encoder/N_proj/Conv")
+}
+
+# the ids' states with the style beside them, [n x (Dim + Style)], from the encoder's [n x Dim]
+fn (p mut Predictor&) states(a mut convnet.Arith&, d mut Array<F32>&, n I64, style Array<F32>&) Array<F32> {
+    x mut Array<F32>& = styled(d, n, Dim, style)
+    for i in range 3 {
+        y := p.Rnns[i].run(a, x, n)
+        adaLayerNorm(y, n, Dim, p.Norms[i].of(style))
+        x ~ styled(y, n, Dim, style)
+    }
+    return x
+}
+
+# every id's frames
+fn (p mut Predictor&) frames(a mut convnet.Arith&, d mut Array<F32>&, n I64, speed F32) Array<I64> {
+    y := p.Bins.run(a, p.Durations.run(a, d, n), n)
+    out := Array<I64>(n)
+    for t in range n {
+        s F32 = 0.0
+        for i in range 50: s += sigmoid(y[t * 50 + i])
+        out[t] = I64((s / speed).RoundEven()).Max(1)
+    }
+    return out
+}
+
+# pitch or energy from the shared LSTM's frames x: 2T numbers
+fn contour(a mut convnet.Arith&, blocks mut Array<Block>&, last convnet.Conv&, x mut Array<F32>&, frames I64, style Array<F32>&) Array<F32> {
+    h mut Array<F32>& = Array<F32>[v for v in x]
+    rows := frames
+    for b in blocks {
+        h ~ b.run(a, h, rows, style)
+        if b.Double: rows *= 2
+    }
+    return apply(a, h, rows, last, rows)
+}
+
+# ---- the decoder ----
+
+# a block of the generator: three times norm, Snake, dilated convolution, norm, Snake, convolution, added to its input
+type Res struct(ch I64, k I64) {
+    Ch I64 = ch
+    N1 mut Array<Fc>& = Array<Fc>[Fc(ch), Fc(ch), Fc(ch)]
+    N2 mut Array<Fc>& = Array<Fc>[Fc(ch), Fc(ch), Fc(ch)]
+    A1 mut Array<Array<F32>>& = Array<Array<F32>>(3)
+    A2 mut Array<Array<F32>>& = Array<Array<F32>>(3)
+    C1 mut Array<convnet.Conv>& = Array<convnet.Conv>[convnet.Conv(ch, ch, k, 1), convnet.Conv(ch, ch, k, 3), convnet.Conv(ch, ch, k, 5)]
+    C2 mut Array<convnet.Conv>& = Array<convnet.Conv>[convnet.Conv(ch, ch, k), convnet.Conv(ch, ch, k), convnet.Conv(ch, ch, k)]
+}
+
+fn (w weights&) res(r mut Res&, which String&) ? KokoroError {
+    t := "decoder.decoder.generator." + which
+    at := "/decoder/decoder/generator/" + which
+    for m in range 3 {
+        try w.fc(r.N1[m], t + ".adain1." + $m + ".fc")
+        try w.fc(r.N2[m], t + ".adain2." + $m + ".fc")
+        r.A1[m] = try w.floats(t + ".alpha1." + $m, r.Ch)
+        r.A2[m] = try w.floats(t + ".alpha2." + $m, r.Ch)
+        try divisible(r.A1[m], t)
+        try divisible(r.A2[m], t)
+        try w.conv(r.C1[m], at + "/convs1." + $m + "/Conv")
+        try w.conv(r.C2[m], at + "/convs2." + $m + "/Conv")
+    }
+}
+
+# Snake divides by a
+fn divisible(a Array<F32>&, of String&) ? KokoroError {
+    for v in a {
+        if v == 0.0: error KokoroError.Malformed("a Snake alpha of 0 in " + of)
+    }
+}
+
+# x + sin^2(a x) / a
+fn snake(x mut Array<F32>&, n I64, ch I64, a Array<F32>&) {
+    inv := Array<F32>[1.0 / v for v in a]
+    for r in range n {
+        for c in range ch {
+            s := (a[c] * x[r * ch + c]).Sin()
+            x[r * ch + c] += inv[c] * s * s
+        }
+    }
+}
+
+fn (r mut Res&) run(a mut convnet.Arith&, input Array<F32>&, n I64, style Array<F32>&) Array<F32> {
+    x mut Array<F32>& = Array<F32>[v for v in input]
+    for m in range 3 {
+        y := Array<F32>[v for v in x]
+        adaIn(y, n, r.Ch, r.N1[m].of(style))
+        snake(y, n, r.Ch, r.A1[m])
+        h := apply(a, y, n, r.C1[m], n)
+        adaIn(h, n, r.Ch, r.N2[m].of(style))
+        snake(h, n, r.Ch, r.A2[m])
+        z := apply(a, h, n, r.C2[m], n)
+        for i in range x.Len(): x[i] += z[i]
+    }
+    return x
+}
+
+Har I64 = 22                    # the source's spectrum: 11 magnitudes and 11 phases a frame
+Frame I64 = 20                  # the transform's window
+Hop I64 = 5
+
+type Decoder struct() {
+    F0In convnet.Conv = convnet.Conv(1, 1, 3, 1, 2)
+    NIn convnet.Conv = convnet.Conv(1, 1, 3, 1, 2)
+    Encode Block = Block(Dim + 2, 1024, false)
+    AsrRes convnet.Conv = convnet.Conv(Dim, 64)
+    Blocks mut Array<Block>& = Array<Block>[Block(1090, 1024, false), Block(1090, 1024, false), Block(1090, 1024, false), Block(1090, 512, true)]
+    Harmonics mut Array<F32>& = Array<F32>(9)
+    HarmonicsBias mut Array<F32>& = Array<F32>(1)
+    Source0 convnet.Conv = convnet.Conv(Har, 256, 12, 1, 6)
+    Source1 convnet.Conv = convnet.Conv(Har, 128)
+    SourceRes0 Res = Res(256, 7)
+    SourceRes1 Res = Res(128, 11)
+    Up0 convnet.Up = convnet.Up(512, 256, 20, 10)
+    Up1 convnet.Up = convnet.Up(256, 128, 12, 6)
+    Stage0 mut Array<Res>& = Array<Res>[Res(256, 3), Res(256, 7), Res(256, 11)]
+    Stage1 mut Array<Res>& = Array<Res>[Res(128, 3), Res(128, 7), Res(128, 11)]
+    Post convnet.Conv = convnet.Conv(128, Har, 7)
+    Basis mut Array<F32>& = Array<F32>(Har * Frame)       # the inverse transform's, [22 x 20]
+    WindowSum mut Array<F32>& = Array<F32>(Frame)
+}
+
+fn (w weights&) decoder(d mut Decoder&) ? KokoroError {
+    at := "/decoder/decoder/"
+    t := "decoder.decoder."
+    try w.conv(d.F0In, at + "F0_conv/Conv")
+    try w.conv(d.NIn, at + "N_conv/Conv")
+    try w.block(d.Encode, at + "encode/", t + "encode")
+    try w.conv(d.AsrRes, at + "asr_res/asr_res.0/Conv")
+    for i in range 4: try w.block(d.Blocks[i], at + "decode." + $i + "/", t + "decode." + $i)
+    g := at + "generator/"
+    d.Harmonics ~ try w.floats(try w.input(g + "m_source/l_linear/MatMul", 1), 9)
+    d.HarmonicsBias ~ try w.floats(try w.input(g + "m_source/l_linear/Add", 0), 1)
+    d.Source0.Pad = 3
+    d.Source1.Pad = 0
+    try w.conv(d.Source0, g + "noise_convs.0/Conv")
+    try w.conv(d.Source1, g + "noise_convs.1/Conv")
+    try w.res(d.SourceRes0, "noise_res.0")
+    try w.res(d.SourceRes1, "noise_res.1")
+    try w.up(d.Up0, g + "ups.0/ConvTranspose")
+    try w.up(d.Up1, g + "ups.1/ConvTranspose")
+    for i in range 3 {
+        try w.res(d.Stage0[i], "resblocks." + $i)
+        try w.res(d.Stage1[i], "resblocks." + $(i + 3))
+    }
+    try w.conv(d.Post, g + "conv_post/Conv")
+    d.Basis ~ try w.floats("decoder.decoder.generator.stft.istft.stft.inverse_basis", d.Basis.Len())
+    d.WindowSum ~ try w.floats("decoder.decoder.generator.stft.istft.stft.window_sum", Frame)
+}
+
+# the sine source: a sample's sum of nine harmonics of the pitch, silent where there is none; f0 has one value every
+# 300 samples
+fn (d Decoder&) source(f0 Array<F32>&) Array<F32> {
+    m := f0.Len()
+    n := m * 300
+    out := Array<F32>(n)
+    phase := Array<F32>(m)
+    for h in range 9 {
+        sum F32 = 0.0
+        for i in range m {
+            r := f0[i] * F32(h + 1) / F32(24000.0)
+            sum += r - r.Floor()
+            phase[i] = sum * F32(2.0) * F32(3.1415927410125732) * F32(300.0)
+        }
+        for j in range n {
+            # linear upsampling by 300, sample centres aligned
+            at := ((F32(j) + F32(0.5)) / F32(300.0) - F32(0.5)).Max(F32(0.0)).Min(F32(m - 1))
+            lo := I64(at)
+            hi := (lo + 1).Min(m - 1)
+            k := at - F32(lo)
+            p := phase[lo] * (1.0 - k) + phase[hi] * k
+            voiced := f0[j / 300] > 10.0
+            if voiced: out[j] += p.Sin() * F32(0.1) * d.Harmonics[h]
+        }
+    }
+    for j in range n: out[j] = (out[j] + d.HarmonicsBias[0]).Tanh()
+    return out
+}
+
+# the source's short-time spectrum: frames of 20 samples every 5, the ends reflected; [frames x 22]
+fn spectrum(x Array<F32>&) Array<F32> {
+    n := x.Len()
+    half := Frame / 2
+    frames := n / Hop + 1
+    window := Array<F32>[F32(0.5 - 0.5 * (6.283185307179586 * F64(i) / F64(Frame)).Cos()) for i in range Frame]
+    cos := Array<F32>[F32((6.283185307179586 * F64(i) / F64(Frame)).Cos()) for i in range Frame]
+    sin := Array<F32>[F32((6.283185307179586 * F64(i) / F64(Frame)).Sin()) for i in range Frame]
+    out := Array<F32>(frames * Har)
+    piece := Array<F32>(Frame)
+    for t in range frames {
+        for i in range Frame {
+            j := t * Hop + i - half
+            if j < 0: j = -j
+            if j >= n: j = 2 * n - 2 - j
+            piece[i] = x[j] * window[i]
+        }
+        for k in range half + 1 {
+            re F32 = 0.0
+            im F32 = 0.0
+            for i in range Frame {
+                re += piece[i] * cos[(k * i) % Frame]
+                im -= piece[i] * sin[(k * i) % Frame]
+            }
+            out[t * Har + k] = (re * re + im * im).Sqrt()
+            angle F32 = 0.0 if re == 0.0 and im == 0.0 else (im / re).Atan()          # an empty bin has no phase
+            if re < 0.0: angle += F32(3.1415927410125732) if im >= 0.0 else F32(-3.1415927410125732)
+            out[t * Har + half + 1 + k] = angle
+        }
+    }
+    return out
+}
+
+# (As the export does it: the window's sum divides the first 20 samples only.)
+# the inverse transform of [frames x 22] magnitudes (the logarithm's) and phases (the sine's): samples
+fn (d Decoder&) invert(x Array<F32>&, frames I64) Array<F32> {
+    half := Frame / 2
+    y := Array<F32>((frames - 1) * Hop + Frame)
+    for t in range frames {
+        for k in range half + 1 {
+            mag := x[t * Har + k].Exp()
+            angle := x[t * Har + half + 1 + k].Sin()
+            re := mag * angle.Cos()
+            im := mag * angle.Sin()
+            for i in range Frame: y[t * Hop + i] += re * d.Basis[k * Frame + i] + im * d.Basis[(half + 1 + k) * Frame + i]
+        }
+    }
+    for i in range Frame {
+        if d.WindowSum[i] > 0.0: y[i] /= d.WindowSum[i]
+    }
+    return Array<F32>[y[i] * F32(4.0) for i in range half, y.Len() - half]
+}
+
+# the mean of three blocks over x
+fn stage(a mut convnet.Arith&, blocks mut Array<Res>&, x mut Array<F32>&, n I64, style Array<F32>&) Array<F32> {
+    sum := Array<F32>(x.Len())
+    for b in blocks {
+        y := b.run(a, x, n, style)
+        for i in range sum.Len(): sum[i] += y[i]
+    }
+    for i in range sum.Len(): sum[i] /= F32(3.0)
+    return sum
+}
+
+# samples from the expanded text states (asr, [T x Dim]), the pitch and energy (2T each) and the decoder's style
+fn (d mut Decoder&) run(a mut convnet.Arith&, asr mut Array<F32>&, t I64, f0 mut Array<F32>&, energy mut Array<F32>&, style Array<F32>&) Array<F32> {
+    f := apply(a, f0, 2 * t, d.F0In, t)
+    e := apply(a, energy, 2 * t, d.NIn, t)
+    fe := beside(f, 1, e, 1, t)
+    x mut Array<F32>& = d.Encode.run(a, beside(asr, Dim, fe, 2, t), t, style)
+    extra := beside(apply(a, asr, t, d.AsrRes, t), 64, fe, 2, t)
+    rows := t
+    for i in range 4 {
+        x ~ d.Blocks[i].run(a, beside(x, 1024, extra, 66, rows), rows, style)
+        if d.Blocks[i].Double: rows *= 2
+    }
+
+    har := spectrum(d.source(f0))
+    frames := har.Len() / Har
+
+    leaky(x, F32(0.1))
+    s0 := apply(a, har, frames, d.Source0, rows * 10)
+    src0 := d.SourceRes0.run(a, s0, rows * 10, style)
+    up0 := Array<F32>(rows * 10 * 256)
+    a.Up(up0, convnet.Plain(x, rows, 512), d.Up0, F32(1.0))
+    rows *= 10
+    for i in range up0.Len(): up0[i] += src0[i]
+    y0 := stage(a, d.Stage0, up0, rows, style)
+
+    leaky(y0, F32(0.1))
+    s1 := apply(a, har, frames, d.Source1, frames)
+    src1 := d.SourceRes1.run(a, s1, frames, style)
+    up1 := Array<F32>((rows * 6 + 1) * 128)
+    a.Up(up1[128:], convnet.Plain(y0, rows, 256), d.Up1, F32(1.0))
+    rows = rows * 6 + 1
+    for c in range 128: up1[c] = up1[2 * 128 + c]               # reflect the first step in
+    for i in range up1.Len(): up1[i] += src1[i]
+    y1 := stage(a, d.Stage1, up1, rows, style)
+
+    leaky(y1, F32(0.01))
+    post := apply(a, y1, rows, d.Post, rows)
+    return d.invert(post, rows)
+}
+
+# ---- the model ----
+
+type Model struct() {
+    Bert Albert = Albert()
+    Project Linear = Linear(Hidden, Dim)
+    Text TextEncoder = TextEncoder()
+    Prosody Predictor = Predictor()
+    Sound Decoder = Decoder()
+    Ids mut Map<String, I64>& = Map<String, I64>()
+    Threads I64 = gemm.Cores()
+}
+
+# the model at path (onnx/model.onnx) with the phonemes of tokenizer.json
+fn Model.Load(path String&, tokenizer String&) Model ? KokoroError, os.Error, onnx.OnnxError {
+    m := Model()
+    f := try onnx.File.Load(path)
+    w := weights(f)
+    for i in range f.Nodes.Len(): w.nodes.Put(f.Nodes[i].Name, i)
+    try w.albert(m.Bert)
+    try w.linear(m.Project, "/encoder/bert_encoder/MatMul", "encoder.bert_encoder.bias")
+    try w.textEncoder(m.Text)
+    try w.predictor(m.Prosody)
+    try w.decoder(m.Sound)
+    try m.vocabulary(try os.ReadFile(tokenizer))
+    return m
+}
+
+fn (m mut Model&) vocabulary(text String&) ? KokoroError {
+    j :~ try json.Json.Parse(text) catch { error KokoroError.Malformed("tokenizer.json is not JSON") }
+    v :~ try (try (try j["model"] catch { error KokoroError.Malformed("no model") })["vocab"] catch { error KokoroError.Malformed("no vocab") }).AsObj() catch { error KokoroError.Malformed("vocab") }
+    for i, k in v.Keys {
+        id := try v.Values[i].AsInt() catch { error KokoroError.Malformed("vocab " + k) }
+        if id < 0 or id >= Vocab: error KokoroError.Malformed("vocab " + k + ": the model has no row " + $id)
+        m.Ids.Put(k, id)
+    }
+}
+
+# the ids of phonemes, a code point at a time, those the model has none for left out, between two 0s
+fn (m Model&) Encode(phonemes String&) Array<I64> ? KokoroError {
+    out := Vec<I64>()
+    out.Push(0)
+    at I64 = 0
+    for at < phonemes.Len() {
+        _, n := try utf8.Decode(phonemes, at) catch { error KokoroError.Malformed("text that is not UTF-8") }
+        id := try m.Ids.Get(String(phonemes[at:at + n])) catch default -1
+        if id > 0: out.Push(id)
+        at += n
+    }
+    out.Push(0)
+    return out.ToArray()
+}
+
+# espeak's IPA (speech/g2p, American) written as the phonemes Kokoro was trained on (its G2P, misaki, writes a
+# diphthong or an affricate as one letter)
+fn Phonemes(ipa String&) String {
+    s :~ String(ipa)
+    pairs := Array<String>["ʔˌn̩", "ʔn", "ʔn̩", "ʔn", "aɪ", "I", "aʊ", "W", "dʒ", "ʤ", "eɪ", "A", "tʃ", "ʧ", "ɔɪ", "Y", "oʊ", "O", "ʲ", "", "ɚ", "əɹ", "r", "ɹ", "x", "k", "ç", "k", "ɐ", "ə", "ɬ", "l", "ɜːɹ", "ɜɹ", "ɜː", "ɜɹ", "ɪə", "iə", "ː", "", "ɾ", "T", "ʔ", "t", "̩", "", "o", "ɔ"]
+    for i in range 0, pairs.Len(), 2: s ~ s.Replace(pairs[i], pairs[i + 1])
+    return s
+}
+
+# a voice: a style for every length of text (voices/<name>.bin: F32, 256 a row)
+type Voice struct(Styles Array<F32>&) {
+    Styles
+}
+
+fn Voice.Load(path String&) Voice ? KokoroError, os.Error {
+    bytes :~ try os.ReadFile(path)
+    n := bytes.Len() / 4
+    if n == 0 or bytes.Len() % (8 * Style) != 0: error KokoroError.Malformed(path + " is not a voice")
+    a := Array<F32>(n)
+    for i in range n {
+        at := 4 * i
+        a[i] = F32.FromBits(U32(U8(bytes[at])) | (U32(U8(bytes[at + 1])) << 8) | (U32(U8(bytes[at + 2])) << 16) | (U32(U8(bytes[at + 3])) << 24))
+    }
+    return Voice(a)
+}
+
+# the samples of ids (Encode's) in voice, speed above 1 faster
+fn (m mut Model&) Speak(ids Array<I64>&, voice Voice&, speed F32) Array<F32> ? KokoroError {
+    n := ids.Len()
+    row := n - 2
+    if not (speed > 0.0 and speed < 100.0): error KokoroError.Malformed("speed " + $speed)
+    for id in ids {
+        if id < 0 or id >= Vocab: error KokoroError.Malformed("id " + $id)
+    }
+    if n > Positions or row < 0 or (row + 1) * 2 * Style > voice.Styles.Len(): error KokoroError.TooLong
+    sound := Array<F32>[voice.Styles[row * 2 * Style + i] for i in range Style]
+    prosody := Array<F32>[voice.Styles[row * 2 * Style + Style + i] for i in range Style]
+    a := convnet.Arith(m.Threads, 1090 * 3)
+
+    d := m.Project.run(a, m.Bert.run(a, ids), n)
+    states := m.Prosody.states(a, d, n, prosody)
+    frames := m.Prosody.frames(a, states, n, speed)
+    total I64 = 0
+    for f in frames: total += f
+
+    shared := m.Prosody.Shared.run(a, expand(states, Dim + Style, frames, total), total)
+    f0 := contour(a, m.Prosody.F0, m.Prosody.F0Out, shared, total, prosody)
+    energy := contour(a, m.Prosody.N, m.Prosody.NOut, shared, total, prosody)
+    asr := expand(m.Text.run(a, ids), Dim, frames, total)
+    return m.Sound.run(a, asr, total, f0, energy, sound)
+}
+
+# text (English) spoken in voice: samples at Rate; a sentence at a time, at most some 500 phonemes
+fn (m mut Model&) Say(g g2p.G2p&, text String&, voice Voice&, speed F32 = 1.0) Array<F32> ? KokoroError {
+    ipa := try g.Phonemes(text, "en") catch { error KokoroError.Malformed("phonemes of " + text) }
+    return try m.Speak(try m.Encode(Phonemes(ipa)), voice, speed)
+}
+
+test Phonemes "espeak's diphthongs, affricates and vowels written as Kokoro was trained" {
+    assert Phonemes("tədˈeɪ mˈoʊstli ɪt͡ʃ") == "tədˈA mˈOstli ɪt͡ʃ"
+    assert Phonemes("dʒˈɔɪ haʊ aɪ") == "ʤˈY hW I"
+    assert Phonemes("tʃˈɜːtʃ bˈʌɾɚ fɔː") == "ʧˈɜɹʧ bˈʌTəɹ fɔ"
+}
+
+test spectrum "the source's spectrum: 22 numbers a frame, a frame every 5 samples; a constant is all in the first two bins" {
+    x := Array<F32>(100)
+    for i in range 100: x[i] = 1.0
+    s := spectrum(x)
+    assert s.Len() == 21 * Har
+    assert (s[10 * Har] - 10.0).Abs() < 1e-4 and (s[10 * Har + 1] - 5.0).Abs() < 1e-4 and s[10 * Har + 5] < 1e-5
+}
+
+test Block "the doubling block's transposed convolution: output j sums input i by tap j - 2i + 1" {
+    b := Block(1, 1, true)
+    b.Pool[0] = 1.0
+    b.Pool[1] = 10.0
+    b.Pool[2] = 100.0
+    x := Array<F32>[1.0, 2.0]
+    y := b.pool(x, 2)
+    assert y.Len() == 4 and y[0] == 10.0 and y[1] == 102.0 and y[2] == 20.0 and y[3] == 200.0
+}
+
+# the model's directory: $OANN_SPEECH (default ~/.cache/oann) /models/kokoro with model.onnx, tokenizer.json and
+# af_heart.bin, and ref/kokoro.f32 as speech/tools/kokoro_reference.py writes it
+test Model "the waveform follows onnxruntime's: same length, the log spectrum within 0.15 (where the files are)" {
+    dir := mel.Cache() + "/models/kokoro"
+    ref := mel.Cache() + "/ref/kokoro.f32"
+    if not os.Exists(dir + "/model.onnx") or not os.Exists(ref) {
+        Println("skipped: no Kokoro model or reference in " + dir)
+        return
+    }
+    m := Model.Load(dir + "/model.onnx", dir + "/tokenizer.json")!
+    v := Voice.Load(dir + "/af_heart.bin")!
+    x := m.Speak(m.Encode(refPhonemes)!, v, 1.0)!
+    bytes :~ os.ReadFile(ref)!
+    assert x.Len() * 4 == bytes.Len(), $x.Len()
+    y := Array<F32>(x.Len())
+    for i in range x.Len() {
+        at := 4 * i
+        y[i] = F32.FromBits(U32(U8(bytes[at])) | (U32(U8(bytes[at + 1])) << 8) | (U32(U8(bytes[at + 2])) << 16) | (U32(U8(bytes[at + 3])) << 24))
+    }
+    gap := spectralGap(x, y)
+    Println("log spectrum gap " + $gap)
+    assert gap < 0.15, $gap
+}
+
+refPhonemes String = "ðə wˈɛðəɹ tədˈA ɪz mˈOstli sˈʌni, wɪð ə hˈI ʌv twˈɛlv dᵊɡɹˈiz."
+
+# the mean difference of the two signals' log magnitude spectra (512-sample frames every 256, 1 added at 0.01)
+fn spectralGap(a Array<F32>&, b Array<F32>&) F64 {
+    n := 512
+    sum F64 = 0.0
+    count I64 = 0
+    for at := 0, at + n <= a.Len(), at += 256 {
+        for k in range n / 2 {
+            ar, ai, br, bi F64 = 0.0, 0.0, 0.0, 0.0
+            for i in range n {
+                w := 0.5 - 0.5 * (6.283185307179586 * F64(i) / F64(n)).Cos()
+                p := 6.283185307179586 * F64((k * i) % n) / F64(n)
+                ar += w * F64(a[at + i]) * p.Cos()
+                ai += w * F64(a[at + i]) * p.Sin()
+                br += w * F64(b[at + i]) * p.Cos()
+                bi += w * F64(b[at + i]) * p.Sin()
+            }
+            sum += (((ar * ar + ai * ai).Sqrt() + 0.01).Log() - ((br * br + bi * bi).Sqrt() + 0.01).Log()).Abs()
+            count += 1
+        }
+    }
+    return sum / F64(count.Max(1))
+}
+
+test spectrum "silence has no phase and no NaN" {
+    for v in spectrum(Array<F32>(100)): assert v == 0.0, $v
+}
+
+test Voice "a file that is not whole rows of 256 numbers is refused" {
+    path := "/tmp/oann-kokoro-voice-" + $time.Now()
+    os.WriteFile(path, String(Array<U8>(2049)))!
+    refused := false
+    try Voice.Load(path) catch { refused = true }
+    os.Remove(path)!
+    assert refused
+}
+
+test Model "an id outside the vocabulary or a speed that is not above 0 is an error, not a crash" {
+    m := Model()
+    v := Voice(Array<F32>(8 * Style))
+    refused I64 = 0
+    try m.Speak(Array<I64>[0, 178, 0], v, 1.0) catch KokoroError.Malformed { refused += 1 }
+    try m.Speak(Array<I64>[0, -1, 0], v, 1.0) catch KokoroError.Malformed { refused += 1 }
+    try m.Speak(Array<I64>[0, 1, 0], v, 0.0) catch KokoroError.Malformed { refused += 1 }
+    assert refused == 3, $refused
+}
+
+test divisible "a model whose Snake would divide by 0 is refused" {
+    refused := false
+    try divisible(Array<F32>[1.0, 0.0], "test") catch { refused = true }
+    assert refused
+}
+
+test Model "a tokenizer with a number the model has no row for is refused" {
+    refused I64 = 0
+    m := Model()
+    for id in Array<String>["-5", "178", "900000000000"] {
+        try m.vocabulary("{\"model\":{\"vocab\":{\"h\":" + id + "}}}") catch KokoroError.Malformed { refused += 1 }
+    }
+    assert refused == 3, $refused
+}

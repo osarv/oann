@@ -3,6 +3,11 @@
 Newest first. Each decision: date, decision, reason, who decided (Oscar, or the thread with Oscar's words quoted).
 A reversed decision stays; add a new entry that says it supersedes the old one. Source: `docs/redesign.md` section 3, `DESIGN.md`, `CLAUDE.md`.
 
+## 2027-01-02: Kokoro ported, not run through onnxruntime
+- Decision: write Kokoro's arithmetic in olang and read only the weights from the ONNX export.
+- Reason: no third-party code in Oscar's app without his yes; everything in olang.
+- Decided by: Oscar picked the voice (1 Jan); the route by the thread.
+
 ## 2026-12-21: language-model and settling research dropped
 - Decision: the research programme on language models and settling networks is dropped; oann stays as a library and framework (tensors, kernels, autodiff, models, inference, GPU backends); the settling code and docs stay as they are.
 - Reason: dropped by Oscar. Decided by: Oscar, 2026-12-21: "we're not actually doing any research at all anymore for any kind of language model or anything. We dropped this."
