@@ -17,8 +17,10 @@ networks, models, training, data and checkpoints; plus inference for openly lice
 - A step, a sweep, a settle and a lesson allocate nothing, each with a test that asserts resident memory did not grow.
 - Results the same for every thread count; per-operation gradient checks in F64.
 - Choose the device once (`device.SetDefault`); GPU through CUDA (`-define Gpu=true`) and Vulkan (`-define Vulkan=true`).
-- Run open-weight models: `llm/` (Qwen2/3), `speech/` (Whisper, Parakeet, VITS), `image/` (FLUX.2 klein); `make test` passes.
+- Run open-weight models: `llm/` (Qwen2/3), `speech/` (Whisper, Parakeet, VITS, Kokoro), `image/` (FLUX.2 klein); `make test` passes.
 - Parakeet leans to hot words: one only replaces words the model wrote, where its score on the sound allows; no words written, nothing added (`speech/hotword.olang`).
+
+- Kokoro follows onnxruntime on the same export (`speech/kokoro.olang` test, where the files are).
 
 ## Must never do
 - Link a BLAS or use code other than olang (a kernel is olang; GPU kernels compile by NVRTC or SPIR-V from olang).

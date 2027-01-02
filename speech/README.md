@@ -21,6 +21,8 @@ committed, as in `llm/`.
 | `who.olang` | `oann-who`, the command: the turns of a clip, or the error against a reference |
 | `listen.olang` | `oann-listen`, the command |
 | `g2p.olang` | `G2p.Load`, `Phonemes(text, "en" or "sv")`: text to the IPA espeak-ng gives the VITS voices (below) |
+| `kokoro.olang` | text to speech, Kokoro-82M (24 kHz, English): `Model.Load(model.onnx, tokenizer.json)`, `Voice.Load(af_heart.bin)`, `Say(g2p, text, voice)` |
+| `convnet.olang` | the convolutions `vits` and `kokoro` share |
 | `vits.olang` | text to speech: `Model.Load` (a transformers VitsModel), `Model.Piper` (a Piper voice's .onnx), `Symbols` (IPA to ids), `Speak` (ids to samples and every id's frames) |
 | `tools/reference.py` | the reference the tests are held to: transformers, F32, on CPU |
 | `tools/speaker_reference.py` | the speaker model's reference: kaldi-native-fbank and onnxruntime on a clip's first 6 s |
@@ -295,6 +297,15 @@ onnxruntime runs en_US-ljspeech-medium at 0.087 (1 thread) and 0.065 (4) on the 
 times 8 - a Cortex-A72 (NEON, no BF16) is roughly 8 times slower on compute-bound work - an estimate, not a measurement:
 Piper's medium voices speak faster than real time there on one core and about twice real time on four; vits-ljs (its
 HiFi-GAN is 512 channels wide, about 13 times Piper's medium arithmetic) does not, which is why the voices are Piper's.
+
+## Text to speech: Kokoro
+
+`kokoro.olang` runs Kokoro-82M (hexgrad, Apache 2.0) from onnx-community/Kokoro-82M-v1.0-ONNX: `onnx/model.onnx`,
+`tokenizer.json`, `voices/af_heart.bin`. English only; a sentence at a time (at most some 500 phonemes); `g2p.olang`'s
+espeak IPA is rewritten to the letters Kokoro was trained on (`Phonemes`). The test compares with
+`tools/kokoro_reference.py`'s onnxruntime output. Speed, 4 x86 cores: 1.7 s of compute for 4.25 s of speech; about 56
+GFLOP a second of speech, nearly all in the decoder's convolutions. A Raspberry Pi 4 cannot keep up; a phone is not
+timed.
 
 ## Who speaks when
 

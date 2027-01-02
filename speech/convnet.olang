@@ -1,0 +1,113 @@
+# speech/convnet - the convolutions the speech networks share (speech/vits, speech/kokoro). Every signal is time-major,
+# a row a step with its channels together, so a convolution is a kernels/gemm product of its patches (made a run of rows
+# at a time on each thread) with the weights as PyTorch stores them, [out x in K]; a transposed convolution of stride s
+# is s ordinary ones, one for each phase of its outputs.
+
+import "../kernels/gemm"
+import "../kernels/mat"
+
+# a convolution's weights and bias; Pad keeps the length where Stride is 1 and Dil (K - 1) is even
+type Conv struct(In I64, Out I64, K I64 = 1, Dil I64 = 1, Stride I64 = 1) {
+    In
+    Out
+    K
+    Dil
+    Stride
+    Pad I64 = (K - 1) * Dil / 2
+    W mut Array<F32>& = Array<F32>(Out * In * K)
+    Bias mut Array<F32>& = Array<F32>(Out)
+}
+
+# a transposed convolution of stride S: K taps, (K - S) / 2 of padding, as S convolutions of K / S taps - phase r's
+# output q (the stretched signal's row q S + r - P) reading input rows q, q - 1, ..
+type Up struct(In I64, Out I64, K I64, S I64) {
+    In
+    Out
+    K
+    S
+    P I64 = (K - S) / 2
+    made := Vec<Conv>()
+    for _ in range S: made.Push(Conv(In, Out, K / S, -1))
+    Phases mut Array<Conv>& = made.ToArray()
+}
+
+Run I64 = 256              # rows of patches a task gathers at a time, at least (fewer where there are fewer per task)
+
+# the workspaces and patch buffers of one synthesis: depth the widest patch (In x K) of any convolution
+type Arith struct(threads I64, depth I64) {
+    Threads I64 = threads.Max(1)
+    made := Vec<gemm.Workspace<F32>>()
+    for _ in range Threads: made.Push(gemm.Workspace<F32>(1, 4096))
+    ws mut Array<gemm.Workspace<F32>>& = made.ToArray()
+    Wide mut gemm.Workspace<F32>& = gemm.Workspace<F32>(Threads, 4096)
+    room I64 = Run * depth
+    col mut Array<F32>& = Array<F32>(Threads * room)
+}
+
+# rows of c's patches gathered at a time over n rows: as many as fit the room, no more than a task's share
+fn (a Arith&) runOf(c Conv&, n I64) I64 { return (a.room / (c.In * c.K)).Min((n + a.Threads - 1) / a.Threads).Max(1) }
+
+# f(task, r0, r1) over the n rows in runs of `run`, the runs dealt to the tasks in turn
+fn (a Arith&) runs(n I64, run I64, f fn&(task I64, r0 I64, r1 I64)) {
+    count := (n + run - 1) / run
+    t := a.Threads.Min(count).Max(1)
+    join {
+        for i in range t: spawn dealt(i, t, count, n, run, f)
+    }
+}
+
+fn dealt(task I64, t I64, count I64, n I64, run I64, f fn&(task I64, r0 I64, r1 I64)) {
+    for r in range task, count, t: f(task, r * run, (r * run + run).Min(n))
+}
+
+# dst = c over src: dst's row i is output q0 + i, reading src's rows q0 + i + k Dil - Pad (zeros outside src's rows),
+# each leaky-ReLU'd by slope first where act; add: the result added to what dst holds
+fn (a mut Arith&) Apply(dst mat.Mat<F32>&, src mat.Mat<F32>&, c Conv&, q0 I64 = 0, act Bool = false, slope F32 = 0.0, add Bool = false) {
+    a.runs(dst.Rows, a.runOf(c, dst.Rows), fn(task I64, r0 I64, r1 I64) { convRun(a.ws[task], a.col[task * a.room:(task + 1) * a.room], dst, src, c, q0, r0, r1, act, slope, add) })
+}
+
+fn convRun(ws mut gemm.Workspace<F32>&, col mut Array<F32>&, dst mat.Mat<F32>&, src mat.Mat<F32>&, c Conv&, q0 I64, r0 I64, r1 I64, act Bool, slope F32, add Bool) {
+    rows := r1 - r0
+    d := c.In * c.K
+    out := mat.Mat<F32>(dst.Data, dst.Off + r0 * dst.Ld, rows, c.Out, dst.Ld)
+    w := mat.Mat<F32>(c.W, 0, c.Out, d, d)
+    beta := F32(1.0) if add else F32(0.0)
+    if c.K == 1 and c.Stride == 1 and not act {
+        gemm.Gemm(ws, out, mat.Mat<F32>(src.Data, src.Off + (q0 + r0) * src.Ld, rows, c.In, src.Ld), false, w, true, beta = beta, epi = gemm.Epilogue.Bias(c.Bias))
+        return
+    }
+    for i in range rows: gather(col, i * d, src, q0 + r0 + i, c, act, slope)
+    gemm.Gemm(ws, out, mat.Mat<F32>(col, 0, rows, d, d), false, w, true, beta = beta, epi = gemm.Epilogue.Bias(c.Bias))
+}
+
+# the patch of output row q into col from at: input channel ch's tap k at ch K + k
+fn gather(col mut Array<F32>&, at I64, src mat.Mat<F32>&, q I64, c Conv&, act Bool, slope F32) {
+    for k in range c.K {
+        j := q * c.Stride + k * c.Dil - c.Pad
+        if j < 0 or j >= src.Rows {
+            for ch in range c.In: col[at + ch * c.K + k] = 0.0
+            continue
+        }
+        o := src.Off + j * src.Ld
+        for ch in range c.In {
+            v := src.Data[o + ch]
+            col[at + ch * c.K + k] = v * slope if act and v < 0.0 else v
+        }
+    }
+}
+
+# a transposed convolution of src's n rows (leaky-ReLU'd by slope first) into dst's n S rows, phase by phase
+fn (a mut Arith&) Up(dst mut Array<F32>&, src mat.Mat<F32>&, u Up&, slope F32) {
+    n := src.Rows
+    for r in range u.S {
+        q0 I64 = 0
+        for q0 * u.S + r - u.P < 0: q0 += 1
+        q1 := (n * u.S - 1 + u.P - r) / u.S + 1
+        if q1 <= q0: continue
+        out := mat.Mat<F32>(dst, (q0 * u.S + r - u.P) * u.Out, q1 - q0, u.Out, u.S * u.Out)
+        a.Apply(out, src, u.Phases[r], q0, true, slope)
+    }
+}
+
+# a as a [rows x cols] matrix
+fn Plain(a mut Array<F32>&, rows I64, cols I64) mat.Mat<F32> { return mat.Mat<F32>(a, 0, rows, cols, cols) }
