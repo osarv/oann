@@ -34,7 +34,6 @@ import "mel"
 type KokoroError error {
     Malformed(what String)
     TooLong                     # more phonemes than the voice has a style for
-    BadInput(what String)       # an id outside the vocabulary, or a speed that is not above 0
 }
 
 Rate I64 = 24000
@@ -826,7 +825,11 @@ fn Model.Load(path String&, tokenizer String&) Model ? KokoroError, os.Error, on
 fn (m mut Model&) vocabulary(text String&) ? KokoroError {
     j :~ try json.Json.Parse(text) catch { error KokoroError.Malformed("tokenizer.json is not JSON") }
     v :~ try (try (try j["model"] catch { error KokoroError.Malformed("no model") })["vocab"] catch { error KokoroError.Malformed("no vocab") }).AsObj() catch { error KokoroError.Malformed("vocab") }
-    for i, k in v.Keys: m.Ids.Put(k, try v.Values[i].AsInt() catch { error KokoroError.Malformed("vocab " + k) })
+    for i, k in v.Keys {
+        id := try v.Values[i].AsInt() catch { error KokoroError.Malformed("vocab " + k) }
+        if id < 0 or id >= Vocab: error KokoroError.Malformed("vocab " + k + ": the model has no row " + $id)
+        m.Ids.Put(k, id)
+    }
 }
 
 # the ids of phonemes, a code point at a time, those the model has none for left out, between two 0s
@@ -874,9 +877,9 @@ fn Voice.Load(path String&) Voice ? KokoroError, os.Error {
 fn (m mut Model&) Speak(ids Array<I64>&, voice Voice&, speed F32) Array<F32> ? KokoroError {
     n := ids.Len()
     row := n - 2
-    if not (speed > 0.0 and speed < 100.0): error KokoroError.BadInput("speed " + $speed)
+    if not (speed > 0.0 and speed < 100.0): error KokoroError.Malformed("speed " + $speed)
     for id in ids {
-        if id < 0 or id >= Vocab: error KokoroError.BadInput("id " + $id)
+        if id < 0 or id >= Vocab: error KokoroError.Malformed("id " + $id)
     }
     if n > Positions or row < 0 or (row + 1) * 2 * Style > voice.Styles.Len(): error KokoroError.TooLong
     sound := Array<F32>[voice.Styles[row * 2 * Style + i] for i in range Style]
@@ -992,9 +995,9 @@ test Model "an id outside the vocabulary or a speed that is not above 0 is an er
     m := Model()
     v := Voice(Array<F32>(8 * Style))
     refused I64 = 0
-    try m.Speak(Array<I64>[0, 178, 0], v, 1.0) catch KokoroError.BadInput { refused += 1 }
-    try m.Speak(Array<I64>[0, -1, 0], v, 1.0) catch KokoroError.BadInput { refused += 1 }
-    try m.Speak(Array<I64>[0, 1, 0], v, 0.0) catch KokoroError.BadInput { refused += 1 }
+    try m.Speak(Array<I64>[0, 178, 0], v, 1.0) catch KokoroError.Malformed { refused += 1 }
+    try m.Speak(Array<I64>[0, -1, 0], v, 1.0) catch KokoroError.Malformed { refused += 1 }
+    try m.Speak(Array<I64>[0, 1, 0], v, 0.0) catch KokoroError.Malformed { refused += 1 }
     assert refused == 3, $refused
 }
 
@@ -1002,4 +1005,13 @@ test divisible "a model whose Snake would divide by 0 is refused" {
     refused := false
     try divisible(Array<F32>[1.0, 0.0], "test") catch { refused = true }
     assert refused
+}
+
+test Model "a tokenizer with a number the model has no row for is refused" {
+    refused I64 = 0
+    m := Model()
+    for id in Array<String>["-5", "178", "900000000000"] {
+        try m.vocabulary("{\"model\":{\"vocab\":{\"h\":" + id + "}}}") catch KokoroError.Malformed { refused += 1 }
+    }
+    assert refused == 3, $refused
 }
