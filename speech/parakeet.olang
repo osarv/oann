@@ -4,8 +4,8 @@
 # 25 European languages told apart by itself.
 #
 # The weights are NeMo's int8 export (sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8, the three ONNX files and tokens.txt),
-# turned once into one safetensors file (Convert) whose products are [Out x In] rows of INT8, so loading is one read per
-# tensor. A product quantizes its input rows to INT8 (each row its own scale) and totals the bytes with the target's
+# turned once into one safetensors file (Convert) whose products are [Out x In] rows of INT8. Those weights, most of the
+# bytes, are not read into memory: the file is mapped (io/mapped) and they are its own pages. A product quantizes its input rows to INT8 (each row its own scale) and totals the bytes with the target's
 # byte dot instructions (Dot4x), which is where the time goes.
 #
 #   Parakeet.Load(path)          the converted file
@@ -19,6 +19,7 @@
 
 import "std/os"
 import "../io/checkpoint"
+import "../io/mapped"
 import "../kernels/elem"
 import "../kernels/gemm"
 import "../kernels/mat"
@@ -166,8 +167,9 @@ type Norm struct(n I64) {
     B mut Array<F32>& = Array<F32>(n)
 }
 
-type reader struct(f checkpoint.File&) {
+type reader struct(f checkpoint.File&, m mapped.Bytes&) {
     f
+    m
 }
 
 fn (r reader&) floats(name String&, n I64) Array<F32> ? Error {
@@ -178,15 +180,21 @@ fn (r reader&) floats(name String&, n I64) Array<F32> ? Error {
 }
 
 fn (r reader&) q(name String&, rows I64, cols I64, bias Bool = false) Q ? Error {
-    w := Array<I8>(rows * cols)
-    t := try tensor.Tensor<I8>.Over(w, 0, rows, cols) catch { error Error.Bad(name) }
-    try r.f.Read(name + ".w", t) catch { error Error.Bad(name) }
+    w :~ try r.bytes(name + ".w", rows, cols)
     s := try r.floats(name + ".s", 1)
     off := try r.floats(name + ".o", 1)
     q := Q(cols, rows, w, s[0], I32(off[0]))
     if bias: q.Bias ~ try r.floats(name + ".b", rows)
     q.Sum()
     return q
+}
+
+# the weights themselves, [rows x cols] INT8: the file's own pages (io/mapped), not a copy - most of the model's bytes
+fn (r reader&) bytes(name String&, rows I64, cols I64) Array<I8>& ? Error {
+    e := try r.f.Find(name) catch { error Error.Bad(name) }
+    if e.Type != checkpoint.Dtype.I8 or e.Shape != Array<I64>[rows, cols] or e.End - e.Begin != rows * cols: error Error.Bad(name)
+    at := try r.f.At(name) catch { error Error.Bad(name) }
+    return r.m.At(at, rows * cols)
 }
 
 fn (r reader&) norm(name String&, n I64) Norm ? Error {
@@ -233,7 +241,7 @@ fn Block.Load(r reader&, p String&) Block ? Error {
         try r.floats(p + "dw", Kernel * Dim), try r.floats(p + "dwb", Dim))
 }
 
-type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Array<F32>&, C2 Array<F32>&, C2B Array<F32>&, C3 mut Array<F32>&, C3B Array<F32>&, C5 Array<F32>&, C5B Array<F32>&, C6 mut Array<F32>&, C6B Array<F32>&, PreOut Q&, Embed Array<F32>&, W0 Q&, R0 Q&, B0 Array<F32>&, W1 Q&, R1 Q&, B1 Array<F32>&, JoinEnc Q&, JoinPred Q&, JoinOut Q&) {
+type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Array<F32>&, C2 Array<F32>&, C2B Array<F32>&, C3 mut Array<F32>&, C3B Array<F32>&, C5 Array<F32>&, C5B Array<F32>&, C6 mut Array<F32>&, C6B Array<F32>&, PreOut Q&, Embed Array<F32>&, W0 Q&, R0 Q&, B0 Array<F32>&, W1 Q&, R1 Q&, B1 Array<F32>&, JoinEnc Q&, JoinPred Q&, JoinOut Q&, Weights mapped.Bytes&) {
     Tokens
     Threads
     C0
@@ -257,6 +265,7 @@ type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Ar
     JoinEnc
     JoinPred
     JoinOut
+    Weights
     Blocks mut Vec<Block>& = Vec<Block>()
     filters Array<F32>& = mel.Filters(Mels, 8000.0, Bins)
     ids mut Map<String, I64>& = Map<String, I64>()     # a piece's token, made at the first hot words
@@ -277,7 +286,8 @@ type Parakeet struct(Tokens Array<String&>&, Threads I64, C0 Array<F32>&, C0B Ar
 # the model of the converted file, its products on `threads` tasks
 fn Parakeet.Load(path String&, threads I64 = 4) Parakeet ? Error, os.Error {
     f := try checkpoint.File.Load(path) catch checkpoint.SafetensorsError e { error Error.Bad($e) }
-    r := reader(f)
+    weights := try mapped.Bytes.Open(path)
+    r := reader(f, weights)
     text := try f.Meta.Get("tokens") catch { error Error.Bad("no tokens") }
     tokens := text.Split("\n")
     if tokens.Len() < Vocab: error Error.Bad("tokens")
@@ -289,7 +299,7 @@ fn Parakeet.Load(path String&, threads I64 = 4) Parakeet ? Error, os.Error {
         try r.floats("embed", Vocab * Pred)
         try r.q("w0", 4 * Pred, Pred), try r.q("r0", 4 * Pred, Pred), try r.floats("b0", 8 * Pred)
         try r.q("w1", 4 * Pred, Pred), try r.q("r1", 4 * Pred, Pred), try r.floats("b1", 8 * Pred)
-        try r.q("jenc", Pred, Dim, true), try r.q("jpred", Pred, Pred, true), try r.q("jout", Vocab + Durations, Pred, true))
+        try r.q("jenc", Pred, Dim, true), try r.q("jpred", Pred, Pred, true), try r.q("jout", Vocab + Durations, Pred, true), weights)
     for i in range Layers: p.Blocks.Push(try Block.Load(r, "l" + $i + "."))
     return p
 }
